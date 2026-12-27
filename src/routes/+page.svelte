@@ -41,6 +41,7 @@
   let urlFocused = $state(false);
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let sidebarOpen = $state(false);
+  let isFullscreen = $state(false);
   let sidebarPanel = $state<'media' | 'history'>('media');
   let mediaSubTab = $state<'streams' | 'downloads'>('streams');
 
@@ -960,6 +961,12 @@
         })
       );
 
+      unlisteners.push(
+        await listen<boolean>('fullscreen-changed', (event) => {
+          isFullscreen = !!event.payload;
+        })
+      );
+
       try {
         controlToken = await invoke<string>('get_control_token');
         mcpToken = await invoke<string>('get_mcp_token');
@@ -998,46 +1005,48 @@
 
 <!-- Main Shell: Strict 80px Obsidian Top Chrome + Collapsible 360px Right Sidebar (Zero HWND Airspace Overlap) -->
 <div class="relative w-screen h-screen bg-zinc-950 text-zinc-100 overflow-hidden">
-  <TopChrome
-    {t}
-    {locale}
-    {tabs}
-    {activeTab}
-    bind:urlInput
-    bind:urlFocused
-    bind:urlInputEl
-    {daemonConnected}
-    {daemonChecking}
-    {dpiEnabled}
-    {adblockEnabled}
-    {togglingDpi}
-    {togglingAdblock}
-    {sidebarOpen}
-    {sidebarPanel}
-    {historyStatus}
-    streamsCount={streams.length}
-    {activeDownloadCount}
-    isBookmarked={isActiveTabBookmarked}
-    {tabError}
-    onClearTabError={() => (tabError = '')}
-    onToggleBookmark={toggleActiveBookmark}
-    onSwitchTab={switchTab}
-    onTabKeydown={handleTabKeydown}
-    onCloseTab={closeTab}
-    onCreateTab={() => createTab()}
-    onToggleLocale={toggleLocale}
-    onGoBack={goBack}
-    onGoForward={goForward}
-    onReloadTab={reloadTab}
-    onNavigate={handleNavigate}
-    onRetryDaemon={() => fetchDaemonStatus(true)}
-    onDpiSwitchChange={handleDpiSwitchChange}
-    onAdblockSwitchChange={handleAdblockSwitchChange}
-    onToggleSidebar={(panel) => toggleSidebar(panel)}
-  />
+  {#if !isFullscreen}
+    <TopChrome
+      {t}
+      {locale}
+      {tabs}
+      {activeTab}
+      bind:urlInput
+      bind:urlFocused
+      bind:urlInputEl
+      {daemonConnected}
+      {daemonChecking}
+      {dpiEnabled}
+      {adblockEnabled}
+      {togglingDpi}
+      {togglingAdblock}
+      {sidebarOpen}
+      {sidebarPanel}
+      {historyStatus}
+      streamsCount={streams.length}
+      {activeDownloadCount}
+      isBookmarked={isActiveTabBookmarked}
+      {tabError}
+      onClearTabError={() => (tabError = '')}
+      onToggleBookmark={toggleActiveBookmark}
+      onSwitchTab={switchTab}
+      onTabKeydown={handleTabKeydown}
+      onCloseTab={closeTab}
+      onCreateTab={() => createTab()}
+      onToggleLocale={toggleLocale}
+      onGoBack={goBack}
+      onGoForward={goForward}
+      onReloadTab={reloadTab}
+      onNavigate={handleNavigate}
+      onRetryDaemon={() => fetchDaemonStatus(true)}
+      onDpiSwitchChange={handleDpiSwitchChange}
+      onAdblockSwitchChange={handleAdblockSwitchChange}
+      onToggleSidebar={(panel) => toggleSidebar(panel)}
+    />
+  {/if}
 
   <!-- Main Content Area (WebView2 native HWND renders on the left; Sidebar occupies exact 360px right) -->
-  <main class="relative w-full h-[calc(100vh-80px)] bg-zinc-950">
+  <main class="relative w-full {isFullscreen ? 'h-screen' : 'h-[calc(100vh-80px)]'} bg-zinc-950">
     {#if tabError}
       <div
         role="alert"
@@ -1123,7 +1132,7 @@
     </div>
 
     <!-- Collapsible 360px Right Sidebar -->
-    {#if sidebarOpen}
+    {#if sidebarOpen && !isFullscreen}
       <aside
         id="serna-sidebar"
         aria-label={sidebarPanel === 'history' ? t.historyPanelTitle : t.mediaPanelTitle}

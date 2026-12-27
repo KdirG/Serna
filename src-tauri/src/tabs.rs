@@ -111,6 +111,7 @@ struct TabManagerInner {
     tabs: Vec<TabEntry>,
     active_tab_id: Option<String>,
     sidebar_open: bool,
+    fullscreen: bool,
     adblock_enabled: bool,
     streams: Vec<DetectedStream>,
     snapshots: HashMap<String, PageContentSnapshot>,
@@ -135,6 +136,7 @@ impl TabManager {
                 tabs: Vec::new(),
                 active_tab_id: None,
                 sidebar_open: false,
+                fullscreen: false,
                 adblock_enabled: true,
                 streams: Vec::new(),
                 snapshots: HashMap::new(),
@@ -258,6 +260,29 @@ impl TabManager {
         self.inner.lock().unwrap().sidebar_open
     }
 
+    pub fn is_fullscreen(&self) -> bool {
+        self.inner.lock().unwrap().fullscreen
+    }
+
+    /// Toggles native window fullscreen and expands the active child WebView to `(0, 0, win_w, win_h)`
+    /// so the 80px top chrome and 360px sidebar are completely hidden during HTML5 video fullscreen.
+    pub fn set_html_fullscreen(&self, app: &AppHandle, fullscreen: bool) {
+        let sidebar_open = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.fullscreen == fullscreen {
+                return;
+            }
+            guard.fullscreen = fullscreen;
+            guard.sidebar_open
+        };
+
+        if let Some(window) = Self::get_main_window(app) {
+            let _ = window.set_fullscreen(fullscreen);
+        }
+        let _ = app.emit("fullscreen-changed", fullscreen);
+        let _ = self.resize_active_webview(app, sidebar_open);
+    }
+
     pub fn is_adblock_enabled(&self) -> bool {
         self.inner.lock().unwrap().adblock_enabled
     }
@@ -363,7 +388,11 @@ impl TabManager {
             .or_else(|| app.get_webview_window("main").map(|w| w.as_ref().window().clone()))
     }
 
-    fn compute_bounds(app: &AppHandle, sidebar_open: bool) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    fn compute_bounds(
+        app: &AppHandle,
+        sidebar_open: bool,
+        fullscreen: bool,
+    ) -> (LogicalPosition<f64>, LogicalSize<f64>) {
         let (win_w, win_h) = if let Some(window) = Self::get_main_window(app) {
             let scale = window.scale_factor().unwrap_or(1.0);
             if let Ok(phys) = window.inner_size() {
@@ -376,14 +405,7 @@ impl TabManager {
             (1400.0, 900.0)
         };
 
-        let sidebar_w = if sidebar_open { RIGHT_SIDEBAR_WIDTH } else { 0.0 };
-        let width = (win_w - sidebar_w).max(200.0);
-        let height = (win_h - TOP_CHROME_HEIGHT).max(200.0);
-
-        (
-            LogicalPosition::new(0.0, TOP_CHROME_HEIGHT),
-            LogicalSize::new(width, height),
-        )
+        compute_bounds_for_size(win_w, win_h, sidebar_open, fullscreen)
     }
 
     fn spawn_child_webview(&self, app: &AppHandle, tab_id: &str, url_str: &str) -> Result<(), String> {
@@ -395,7 +417,7 @@ impl TabManager {
             .map_err(|e| e.to_string())?;
 
         let sidebar_open = self.is_sidebar_open();
-        let (pos, size) = Self::compute_bounds(app, sidebar_open);
+        let (pos, size) = Self::compute_bounds(app, sidebar_open, self.is_fullscreen());
 
         let init_js = build_init_script(self.is_adblock_enabled());
         let tab_label = tab_id.to_string();
@@ -459,13 +481,20 @@ impl TabManager {
         webview: &tauri::Webview,
         bound_tab_id: &str,
     ) {
-        use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
-        use windows_core::PWSTR;
+        use webview2_com::{
+            take_pwstr, ContainsFullScreenElementChangedEventHandler,
+            WebMessageReceivedEventHandler,
+        };
+        use windows_core::{BOOL, PWSTR};
 
         let app_msg = app.clone();
         let tm_msg = self.clone();
         let hv_msg = self.history_vault.clone();
         let tab_id_owned = bound_tab_id.to_string();
+
+        let app_fs = app.clone();
+        let tm_fs = self.clone();
+        let tab_id_fs = bound_tab_id.to_string();
 
         let _ = webview.with_webview(move |platform_wv| unsafe {
             let controller = platform_wv.controller();
@@ -488,6 +517,24 @@ impl TabManager {
                     Ok(())
                 }));
                 let _ = core_wv.add_WebMessageReceived(&handler, &mut reg_token);
+
+                // Native HTML5 video fullscreen handler (works across same-origin & cross-origin iframes)
+                let mut fs_token = 0i64;
+                let fs_handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                    move |sender, _args| {
+                        if let Some(wv) = sender {
+                            let mut is_fs = BOOL(0);
+                            if wv.ContainsFullScreenElement(&mut is_fs).is_ok() {
+                                let entering = is_fs.as_bool();
+                                if entering || tm_fs.active_tab_id().as_deref() == Some(tab_id_fs.as_str()) {
+                                    tm_fs.set_html_fullscreen(&app_fs, entering);
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = core_wv.add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token);
             }
         });
     }
@@ -562,6 +609,10 @@ impl TabManager {
             (prev, entry.info.url.clone(), entry.info.sleeping)
         };
 
+        if self.is_fullscreen() && prev_active.as_deref() != Some(tab_id) {
+            self.set_html_fullscreen(app, false);
+        }
+
         if let Some(prev_id) = prev_active {
             if prev_id != tab_id {
                 if let Some(prev_wv) = app.get_webview(&prev_id) {
@@ -604,6 +655,9 @@ impl TabManager {
     }
 
     pub fn close_tab(&self, app: &AppHandle, tab_id: &str) -> Result<(), String> {
+        if self.is_fullscreen() && self.active_tab_id().as_deref() == Some(tab_id) {
+            self.set_html_fullscreen(app, false);
+        }
         if let Some(wv) = app.get_webview(tab_id) {
             let _ = wv.hide();
             if let Err(e) = wv.close() {
@@ -745,11 +799,12 @@ impl TabManager {
     }
 
     pub fn resize_active_webview(&self, app: &AppHandle, sidebar_open: bool) -> Result<(), String> {
-        {
+        let fullscreen = {
             let mut guard = self.inner.lock().unwrap();
             guard.sidebar_open = sidebar_open;
-        }
-        let (pos, size) = Self::compute_bounds(app, sidebar_open);
+            guard.fullscreen
+        };
+        let (pos, size) = Self::compute_bounds(app, sidebar_open, fullscreen);
         if let Some(active_id) = self.active_tab_id() {
             if let Some(wv) = app.get_webview(&active_id) {
                 let _ = wv.set_position(pos);
@@ -950,6 +1005,28 @@ impl TabManager {
             }
         });
     }
+}
+
+fn compute_bounds_for_size(
+    win_w: f64,
+    win_h: f64,
+    sidebar_open: bool,
+    fullscreen: bool,
+) -> (LogicalPosition<f64>, LogicalSize<f64>) {
+    if fullscreen {
+        return (
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(win_w.max(200.0), win_h.max(200.0)),
+        );
+    }
+    let sidebar_w = if sidebar_open { RIGHT_SIDEBAR_WIDTH } else { 0.0 };
+    let width = (win_w - sidebar_w).max(200.0);
+    let height = (win_h - TOP_CHROME_HEIGHT).max(200.0);
+
+    (
+        LogicalPosition::new(0.0, TOP_CHROME_HEIGHT),
+        LogicalSize::new(width, height),
+    )
 }
 
 const MAX_WEBVIEW_MSG_BYTES: usize = 65_536;
@@ -1169,6 +1246,21 @@ fn handle_untrusted_webview_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fullscreen_bounds_cover_top_chrome_and_sidebar() {
+        let (pos_norm, size_norm) = compute_bounds_for_size(1920.0, 1080.0, true, false);
+        assert_eq!(pos_norm.x, 0.0);
+        assert_eq!(pos_norm.y, TOP_CHROME_HEIGHT);
+        assert_eq!(size_norm.width, 1920.0 - RIGHT_SIDEBAR_WIDTH);
+        assert_eq!(size_norm.height, 1080.0 - TOP_CHROME_HEIGHT);
+
+        let (pos_fs, size_fs) = compute_bounds_for_size(1920.0, 1080.0, true, true);
+        assert_eq!(pos_fs.x, 0.0);
+        assert_eq!(pos_fs.y, 0.0);
+        assert_eq!(size_fs.width, 1920.0);
+        assert_eq!(size_fs.height, 1080.0);
+    }
 
     #[test]
     fn test_oauth_and_blank_popups_are_allowed_natively() {
