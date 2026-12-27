@@ -6,7 +6,8 @@
 /// 2) Keyboard shortcut forwarding (Ctrl+T, Ctrl+W, Ctrl+Tab, F5)
 /// 3) Top-frame SPA URL tracker & event-driven page text snapshot reporter
 /// 4) Dynamic Userscripts loaded from `~/.serna/scripts/*.js` (matched via `@match` headers)
-pub fn build_init_script() -> String {
+pub fn build_init_script(adblock_enabled: bool) -> String {
+    let adblock_flag = if adblock_enabled { "true" } else { "false" };
     let template = r#"(function() {
   if (window.__SERNA_INJECTED__) return;
   window.__SERNA_INJECTED__ = true;
@@ -285,8 +286,12 @@ pub fn build_init_script() -> String {
   }
 })();"#;
 
-    let mut core = template.to_string();
-    let user_bundle = crate::userscripts::build_userscripts_bundle();
+    let adblock_loaded = if adblock_enabled { "true" } else { "false" };
+    let mut core = format!(
+        "window.__SERNA_ADBLOCK_ENABLED__ = {};\nwindow.__SERNA_ADBLOCK_SCRIPTS_LOADED__ = {};\n{}",
+        adblock_flag, adblock_loaded, template
+    );
+    let user_bundle = crate::userscripts::build_userscripts_bundle(adblock_enabled);
     if !user_bundle.is_empty() {
         core.push('\n');
         core.push_str(&user_bundle);

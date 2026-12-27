@@ -111,6 +111,7 @@ struct TabManagerInner {
     tabs: Vec<TabEntry>,
     active_tab_id: Option<String>,
     sidebar_open: bool,
+    adblock_enabled: bool,
     streams: Vec<DetectedStream>,
     snapshots: HashMap<String, PageContentSnapshot>,
 }
@@ -134,6 +135,7 @@ impl TabManager {
                 tabs: Vec::new(),
                 active_tab_id: None,
                 sidebar_open: false,
+                adblock_enabled: true,
                 streams: Vec::new(),
                 snapshots: HashMap::new(),
             })),
@@ -256,6 +258,70 @@ impl TabManager {
         self.inner.lock().unwrap().sidebar_open
     }
 
+    pub fn is_adblock_enabled(&self) -> bool {
+        self.inner.lock().unwrap().adblock_enabled
+    }
+
+    /// Updates the host-side AdBlock flag and pushes ONLY a boolean flag (`true`/`false`)
+    /// to every open tab WebView — never any secret token. New tabs omit `@requires-adblock`
+    /// userscripts completely when disabled.
+    pub fn set_adblock_enabled(&self, app: &AppHandle, enabled: bool) {
+        let tab_ids: Vec<String> = {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.adblock_enabled == enabled {
+                return;
+            }
+            guard.adblock_enabled = enabled;
+            guard
+                .tabs
+                .iter()
+                .filter(|t| !t.info.sleeping && !is_newtab_url(&t.info.url))
+                .map(|t| t.info.id.clone())
+                .collect()
+        };
+
+        let js = if enabled {
+            let adblock_bundle = crate::userscripts::build_adblock_only_userscripts_bundle();
+            if adblock_bundle.is_empty() {
+                "window.__SERNA_ADBLOCK_ENABLED__ = true;".to_string()
+            } else {
+                format!(
+                    "window.__SERNA_ADBLOCK_ENABLED__ = true; if (!window.__SERNA_ADBLOCK_SCRIPTS_LOADED__) {{ window.__SERNA_ADBLOCK_SCRIPTS_LOADED__ = true; {} }}",
+                    adblock_bundle
+                )
+            }
+        } else {
+            "window.__SERNA_ADBLOCK_ENABLED__ = false;".to_string()
+        };
+        for id in tab_ids {
+            if let Some(wv) = app.get_webview(&id) {
+                let _ = wv.eval(&js);
+            }
+        }
+    }
+
+    /// Re-applies the current host AdBlock boolean to a specific tab after page reload/navigation,
+    /// since WebView2's `initialization_script` is fixed at WebView creation time.
+    pub fn sync_tab_adblock_flag(&self, app: &AppHandle, tab_id: &str) {
+        let enabled = self.is_adblock_enabled();
+        if let Some(wv) = app.get_webview(tab_id) {
+            if enabled {
+                let adblock_bundle = crate::userscripts::build_adblock_only_userscripts_bundle();
+                if adblock_bundle.is_empty() {
+                    let _ = wv.eval("window.__SERNA_ADBLOCK_ENABLED__ = true;");
+                } else {
+                    let js = format!(
+                        "window.__SERNA_ADBLOCK_ENABLED__ = true; if (!window.__SERNA_ADBLOCK_SCRIPTS_LOADED__) {{ window.__SERNA_ADBLOCK_SCRIPTS_LOADED__ = true; {} }}",
+                        adblock_bundle
+                    );
+                    let _ = wv.eval(&js);
+                }
+            } else {
+                let _ = wv.eval("window.__SERNA_ADBLOCK_ENABLED__ = false;");
+            }
+        }
+    }
+
     pub fn first_party_favicon(raw_url: &str) -> Option<String> {
         let parsed = Url::parse(raw_url).ok()?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -331,7 +397,7 @@ impl TabManager {
         let sidebar_open = self.is_sidebar_open();
         let (pos, size) = Self::compute_bounds(app, sidebar_open);
 
-        let init_js = build_init_script();
+        let init_js = build_init_script(self.is_adblock_enabled());
         let tab_label = tab_id.to_string();
 
         // Clones for on_new_window
@@ -1063,6 +1129,7 @@ fn handle_untrusted_webview_message(
             }
             let favicon = TabManager::first_party_favicon(&p.url);
             tm.update_tab_url(app, bound_tab_id, p.url, favicon);
+            tm.sync_tab_adblock_flag(app, bound_tab_id);
             let title = truncate_chars(p.title.trim(), MAX_TITLE_CHARS);
             if !title.is_empty() {
                 tm.update_tab_title(app, bound_tab_id, title);
@@ -1181,11 +1248,19 @@ mod tests {
 
     #[test]
     fn test_init_script_contains_zero_secrets_or_bridge_urls() {
-        let js = build_init_script();
-        assert!(!js.contains("10811"), "init script must not reference bridge port 10811");
-        assert!(!js.contains("BRIDGE_TOKEN"), "init script must not contain any secret token");
-        assert!(!js.contains("?token="), "init script must not pass tokens in URLs");
-        assert!(js.contains("window.chrome.webview.postMessage"));
+        // Ensure any legacy v0/v1 YouTube script on the machine is migrated first
+        crate::userscripts::ensure_default_scripts();
+
+        let js_on = build_init_script(true);
+        assert!(!js_on.contains("10811"), "init script must not reference bridge port 10811");
+        assert!(!js_on.contains("10809"), "init script must not reference control port 10809");
+        assert!(!js_on.contains("BRIDGE_TOKEN"), "init script must not contain any secret token");
+        assert!(!js_on.contains("?token="), "init script must not pass tokens in URLs");
+        assert!(js_on.contains("window.chrome.webview.postMessage"));
+        assert!(js_on.contains("window.__SERNA_ADBLOCK_ENABLED__ = true;"));
+
+        let js_off = build_init_script(false);
+        assert!(js_off.contains("window.__SERNA_ADBLOCK_ENABLED__ = false;"));
     }
 
     #[test]

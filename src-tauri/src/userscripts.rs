@@ -7,6 +7,48 @@ const DEFAULT_YOUTUBE_SCRIPT: &str = r#"// ==UserScript==
 // @match        *://*.youtube.com/*
 // @match        *://youtube.com/*
 // @run-at       document-start
+// @requires-adblock true
+// ==/UserScript==
+
+(function() {
+  function runYouTubeAdCleaner() {
+    try {
+      if (window.__SERNA_ADBLOCK_ENABLED__ === false) return;
+
+      const skipBtn = document.querySelector(
+        ".ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, button.ytp-ad-skip-button-modern"
+      );
+      if (skipBtn) skipBtn.click();
+
+      const adShowing = document.querySelector(".ad-showing, .ad-interrupting");
+      const video = document.querySelector("video.html5-main-video");
+      if (adShowing && video) {
+        video.muted = true;
+        if (isFinite(video.duration) && video.duration > 0) {
+          video.currentTime = video.duration;
+        }
+      }
+
+      const banners = document.querySelectorAll(
+        "ytd-ad-slot-renderer, ytd-banner-promo-renderer, #player-ads, .ytp-ad-overlay-container, ytd-promoted-sparkles-web-renderer"
+      );
+      banners.forEach(function(el) {
+        el.style.display = "none";
+      });
+    } catch (_) {}
+  }
+
+  setInterval(runYouTubeAdCleaner, 500);
+})();
+"#;
+
+/// Previous unmodified v1 YouTube default script (without `@requires-adblock` or flag check)
+/// used to safely migrate existing installations without clobbering user-edited scripts.
+const LEGACY_V1_YOUTUBE_SCRIPT: &str = r#"// ==UserScript==
+// @name         YouTube Ad Skipper
+// @match        *://*.youtube.com/*
+// @match        *://youtube.com/*
+// @run-at       document-start
 // ==/UserScript==
 
 (function() {
@@ -71,6 +113,7 @@ pub struct UserscriptMeta {
     pub name: String,
     pub matches: Vec<String>,
     pub enabled: bool,
+    pub requires_adblock: bool,
     pub run_at: String,
     pub path: String,
 }
@@ -90,19 +133,30 @@ pub fn scripts_dir() -> PathBuf {
     home.join(".serna").join("scripts")
 }
 
-/// Ensures `~/.serna/scripts/` exists and seeds default userscripts on first run.
+/// Ensures `~/.serna/scripts/` exists, seeds default userscripts on first run,
+/// and upgrades unmodified legacy `youtube-ad-skipper.user.js` copies (including old
+/// versions that polled `127.0.0.1:10809/status` without auth) to the v2 host-synced version.
 pub fn ensure_default_scripts() {
     let dir = scripts_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
 
+    let yt_path = dir.join("youtube-ad-skipper.user.js");
+    if yt_path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&yt_path) {
+            if is_legacy_unmodified_youtube_script(&existing) {
+                let _ = std::fs::write(&yt_path, DEFAULT_YOUTUBE_SCRIPT);
+            }
+        }
+    }
+
     let marker = dir.join(".seeded");
-    if marker.exists() {
+    let marker_ver = std::fs::read_to_string(&marker).unwrap_or_default();
+    if marker_ver.trim() == "v2" {
         return;
     }
 
-    let yt_path = dir.join("youtube-ad-skipper.user.js");
     if !yt_path.exists() {
         let _ = std::fs::write(&yt_path, DEFAULT_YOUTUBE_SCRIPT);
     }
@@ -112,7 +166,21 @@ pub fn ensure_default_scripts() {
         let _ = std::fs::write(&ddg_path, DEFAULT_DDG_SCRIPT);
     }
 
-    let _ = std::fs::write(&marker, b"v1\n");
+    let _ = std::fs::write(&marker, b"v2\n");
+}
+
+/// Detects unmodified legacy default YouTube Ad Skipper scripts so existing installs
+/// are cleanly migrated without touching user-customized scripts.
+pub fn is_legacy_unmodified_youtube_script(content: &str) -> bool {
+    let norm = content.replace("\r\n", "\n");
+    let v1_norm = LEGACY_V1_YOUTUBE_SCRIPT.replace("\r\n", "\n");
+    if norm.trim() == v1_norm.trim() {
+        return true;
+    }
+    // Earlier v0 default polled http://127.0.0.1:10809 (/status) directly from the page
+    norm.contains("@name         YouTube Ad Skipper")
+        && norm.contains("127.0.0.1:10809")
+        && norm.contains("runYouTubeAdCleaner")
 }
 
 /// Loads all `*.js` userscripts from `~/.serna/scripts/` sorted by filename.
@@ -160,6 +228,7 @@ pub fn parse_userscript(path: &Path, content: &str) -> Userscript {
     let mut name = filename.clone();
     let mut matches: Vec<String> = Vec::new();
     let mut enabled = true;
+    let mut requires_adblock = false;
     let mut run_at = "document-start".to_string();
 
     let mut in_header = false;
@@ -192,6 +261,12 @@ pub fn parse_userscript(path: &Path, content: &str) -> Userscript {
             "@enabled" => {
                 enabled = !matches!(val.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off");
             }
+            "@requires-adblock" => {
+                requires_adblock = matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                );
+            }
             "@run-at" => run_at = val.to_ascii_lowercase(),
             _ => {}
         }
@@ -207,6 +282,7 @@ pub fn parse_userscript(path: &Path, content: &str) -> Userscript {
             name,
             matches,
             enabled,
+            requires_adblock,
             run_at,
             path: path.to_string_lossy().to_string(),
         },
@@ -265,12 +341,30 @@ fn escape_regex_with_wildcard(s: &str) -> String {
 
 /// Compiles all enabled userscripts from `~/.serna/scripts/*.js` into a single
 /// isolated JavaScript bundle guarded by each script's `@match` rules.
-pub fn build_userscripts_bundle() -> String {
+/// Scripts declaring `@requires-adblock true` are omitted completely when `adblock_enabled` is false.
+pub fn build_userscripts_bundle(adblock_enabled: bool) -> String {
     let scripts = load_userscripts();
+    compile_userscripts_bundle(&scripts, adblock_enabled)
+}
+
+/// Compiles ONLY enabled userscripts that declare `@requires-adblock true`
+/// so Rust can dynamically inject them into already-open tabs when AdBlock is toggled ON.
+pub fn build_adblock_only_userscripts_bundle() -> String {
+    let scripts: Vec<Userscript> = load_userscripts()
+        .into_iter()
+        .filter(|s| s.meta.enabled && s.meta.requires_adblock)
+        .collect();
+    compile_userscripts_bundle(&scripts, true)
+}
+
+pub fn compile_userscripts_bundle(scripts: &[Userscript], adblock_enabled: bool) -> String {
     let mut bundle = String::new();
 
     for script in scripts {
         if !script.meta.enabled {
+            continue;
+        }
+        if script.meta.requires_adblock && !adblock_enabled {
             continue;
         }
         let regex_literals: Vec<String> = script
@@ -384,5 +478,27 @@ console.log("hi");
         let re = match_pattern_to_regex("*://*.youtube.com/*");
         assert_eq!(re, r"^https?://(?:[^/]+\.)?youtube\.com\/.*$");
         assert_eq!(match_pattern_to_regex("<all_urls>"), "^https?://.*$");
+    }
+
+    #[test]
+    fn skips_adblock_userscripts_when_adblock_disabled() {
+        let yt = parse_userscript(Path::new("youtube-ad-skipper.user.js"), DEFAULT_YOUTUBE_SCRIPT);
+        assert!(yt.meta.requires_adblock);
+
+        let bundle_on = compile_userscripts_bundle(&[yt.clone()], true);
+        assert!(bundle_on.contains("runYouTubeAdCleaner"));
+
+        let bundle_off = compile_userscripts_bundle(&[yt], false);
+        assert!(!bundle_off.contains("runYouTubeAdCleaner"));
+    }
+
+    #[test]
+    fn detects_legacy_youtube_scripts_for_safe_migration() {
+        assert!(is_legacy_unmodified_youtube_script(LEGACY_V1_YOUTUBE_SCRIPT));
+        let legacy_v0 = "// ==UserScript==\n// @name         YouTube Ad Skipper\n// ==/UserScript==\nfetch('http://127.0.0.1:10809/status'); function runYouTubeAdCleaner(){}";
+        assert!(is_legacy_unmodified_youtube_script(legacy_v0));
+
+        let custom = "// ==UserScript==\n// @name         My Custom YT Script\n// ==/UserScript==\nconsole.log('custom');";
+        assert!(!is_legacy_unmodified_youtube_script(custom));
     }
 }

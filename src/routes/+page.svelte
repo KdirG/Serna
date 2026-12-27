@@ -46,6 +46,7 @@
 
   let dpiEnabled = $state(false);
   let adblockEnabled = $state(true);
+  let lastSyncedAdblock: boolean | null = null;
   let blockedDomainsCount = $state(0);
   let allowedDomains = $state<string[]>([]);
   let dohProvider = $state('cloudflare');
@@ -162,6 +163,12 @@
     }
   }
 
+  function syncAdblockToRust(enabled: boolean) {
+    if (!inTauri || lastSyncedAdblock === enabled) return;
+    lastSyncedAdblock = enabled;
+    void invoke('sync_adblock_state', { enabled }).catch(() => {});
+  }
+
   function controlHeaders(): Record<string, string> {
     return controlToken ? { 'X-Serna-Token': controlToken } : {};
   }
@@ -181,6 +188,7 @@
       const wasOffline = !daemonConnected;
       dpiEnabled = data.dpi_enabled;
       adblockEnabled = data.adblock_enabled;
+      syncAdblockToRust(data.adblock_enabled);
       blockedDomainsCount = data.blocked_domains_count ?? 0;
       allowedDomains = data.allowed_domains ?? [];
       if (data.doh_provider) dohProvider = data.doh_provider;
@@ -233,6 +241,7 @@
       const data: DaemonStatus = await res.json();
       dpiEnabled = data.dpi_enabled;
       adblockEnabled = data.adblock_enabled;
+      syncAdblockToRust(data.adblock_enabled);
       daemonConnected = true;
       announce(`${t.adblockLabel}: ${adblockEnabled ? t.stateOn : t.stateOff}`);
     } catch {

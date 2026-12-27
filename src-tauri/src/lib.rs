@@ -269,6 +269,11 @@ fn resize_active_webview(
 }
 
 #[tauri::command]
+fn sync_adblock_state(app: AppHandle, state: State<'_, TabManager>, enabled: bool) {
+    state.set_adblock_enabled(&app, enabled);
+}
+
+#[tauri::command]
 fn history_status(state: State<'_, HistoryVault>) -> HistoryStatus {
     state.status()
 }
@@ -366,6 +371,7 @@ pub fn run() {
             go_forward,
             reload_tab,
             resize_active_webview,
+            sync_adblock_state,
             history_status,
             history_set_enabled,
             history_set_mcp_access,
