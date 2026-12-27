@@ -10,23 +10,7 @@ const DEFAULT_YOUTUBE_SCRIPT: &str = r#"// ==UserScript==
 // ==/UserScript==
 
 (function() {
-  const CONTROL_URL = "http://127.0.0.1:10809";
-  const rawFetch = window.fetch ? window.fetch.bind(window) : null;
-  let adblockOn = true;
-
-  function syncAdblockStatus() {
-    if (!rawFetch) return;
-    rawFetch(CONTROL_URL + "/status", { mode: "cors" })
-      .then(function(r) { return r.json(); })
-      .then(function(data) { adblockOn = !!data.adblock_enabled; })
-      .catch(function() {});
-  }
-
-  syncAdblockStatus();
-  setInterval(syncAdblockStatus, 4000);
-
   function runYouTubeAdCleaner() {
-    if (!adblockOn) return;
     try {
       const skipBtn = document.querySelector(
         ".ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button, button.ytp-ad-skip-button-modern"

@@ -4,7 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::history::HistoryVault;
-use crate::tabs::{DetectedStream, PageContentSnapshot, TabManager};
+use crate::tabs::TabManager;
 
 const BRIDGE_ADDR: &str = "127.0.0.1:10811";
 
@@ -19,33 +19,10 @@ struct NavigateReq {
     tab_id: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ShortcutReq {
-    action: String,
-    tab_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct UrlUpdateReq {
-    tab_id: String,
-    url: String,
-    title: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ContentSnapshotReq {
-    tab_id: String,
-    title: String,
-    url: String,
-    text: String,
-    #[serde(default)]
-    has_password_field: bool,
-}
-
-/// Starts a localhost-only HTTP bridge on 127.0.0.1:10811 protected by a per-session secret token.
-/// Used by:
-/// 1) The Go MCP server (`serna-daemon`) via `X-Serna-Token` header
-/// 2) Injected WebView initialization scripts via `?token=<session_token>`
+/// Starts a private localhost-only daemon-to-Rust RPC bridge on 127.0.0.1:10811.
+/// ONLY `serna-daemon` receives `session_token` via OS process environment; no web page
+/// or WebView ever receives this token. Rejects any Origin header, enforces Host header,
+/// requires X-Serna-Token header (constant-time), and emits zero CORS headers.
 pub fn start_bridge(
     app: AppHandle,
     tab_manager: TabManager,
@@ -147,25 +124,52 @@ async fn handle_conn(
     let full_target = parts[1];
     let (path, query_str) = full_target.split_once('?').unwrap_or((full_target, ""));
 
-    if method == "OPTIONS" {
-        let _ = write_response(&mut stream, 204, "").await;
-        return;
-    }
-
-    // Authenticate every non-OPTIONS request via `X-Serna-Token` header or `?token=` query param
-    let mut provided_token = query_param(query_str, "token");
-    if provided_token.is_none() {
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("x-serna-token") {
-                    provided_token = Some(v.trim().to_string());
-                    break;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut header_token: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_ascii_lowercase());
+            } else if key.eq_ignore_ascii_case("origin") && !val.is_empty() {
+                origin_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-serna-token") && !val.is_empty() {
+                header_token = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") && header_token.is_none() {
+                if let Some(bearer) = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                {
+                    header_token = Some(bearer.trim().to_string());
                 }
             }
         }
     }
 
-    if provided_token.as_deref() != Some(expected_token.as_str()) {
+    // 1. Strict Host header validation (anti-DNS-rebinding)
+    let valid_host = matches!(
+        host_header.as_deref(),
+        Some("127.0.0.1:10811") | Some("localhost:10811")
+    );
+    if !valid_host {
+        let _ = write_response(&mut stream, 403, r#"{"error":"forbidden host"}"#).await;
+        return;
+    }
+
+    // 2. Reject ALL browser requests carrying an Origin header or CORS preflight
+    if origin_header.is_some() || method == "OPTIONS" {
+        let _ = write_response(&mut stream, 403, r#"{"error":"forbidden origin"}"#).await;
+        return;
+    }
+
+    // 3. Mandatory header-only constant-time token auth (no query-string tokens)
+    if !header_token
+        .as_deref()
+        .map(|t| constant_time_eq(t.as_bytes(), expected_token.as_bytes()))
+        .unwrap_or(false)
+    {
         let _ = write_response(&mut stream, 401, r#"{"error":"unauthorized"}"#).await;
         return;
     }
@@ -212,70 +216,7 @@ async fn handle_conn(
             },
             Err(e) => (400, serde_json::json!({ "error": e.to_string() }).to_string()),
         },
-        ("POST", "/ipc/stream") => {
-            if let Ok(detected) = serde_json::from_str::<DetectedStream>(body) {
-                tm.record_stream(&app, detected);
-                (200, r#"{"ok":true}"#.to_string())
-            } else {
-                (400, r#"{"error":"invalid stream payload"}"#.to_string())
-            }
-        }
-        ("POST", "/ipc/shortcut") => {
-            if let Ok(sc) = serde_json::from_str::<ShortcutReq>(body) {
-                match sc.action.as_str() {
-                    "new-tab" => {
-                        let _ = tm.create_tab(&app, None);
-                    }
-                    "close-tab" => {
-                        if let Some(id) = sc.tab_id.or_else(|| tm.active_tab_id()) {
-                            let _ = tm.close_tab(&app, &id);
-                        }
-                    }
-                    "next-tab" => {
-                        let _ = tm.next_tab(&app);
-                    }
-                    "reload" => {
-                        let _ = tm.reload_active_tab(&app);
-                    }
-                    _ => {}
-                }
-                (200, r#"{"ok":true}"#.to_string())
-            } else {
-                (400, r#"{"error":"invalid shortcut payload"}"#.to_string())
-            }
-        }
-        ("POST", "/ipc/url") => {
-            if let Ok(req) = serde_json::from_str::<UrlUpdateReq>(body) {
-                let favicon = url::Url::parse(&req.url).ok().and_then(|u| {
-                    u.host_str()
-                        .map(|h| format!("https://www.google.com/s2/favicons?domain={}&sz=32", h))
-                });
-                tm.update_tab_url(&app, &req.tab_id, req.url, favicon);
-                if let Some(title) = req.title {
-                    if !title.trim().is_empty() {
-                        tm.update_tab_title(&app, &req.tab_id, title);
-                    }
-                }
-                (200, r#"{"ok":true}"#.to_string())
-            } else {
-                (400, r#"{"error":"invalid url payload"}"#.to_string())
-            }
-        }
-        ("POST", "/ipc/content") => {
-            if let Ok(req) = serde_json::from_str::<ContentSnapshotReq>(body) {
-                hv.record_page(&req.url, &req.title, &req.text, req.has_password_field);
-                tm.record_snapshot(PageContentSnapshot {
-                    tab_id: req.tab_id,
-                    title: req.title,
-                    url: req.url,
-                    text: req.text,
-                });
-                (200, r#"{"ok":true}"#.to_string())
-            } else {
-                (400, r#"{"error":"invalid snapshot payload"}"#.to_string())
-            }
-        }
-        _ => (404, r#"{"error":"not found"}"#.to_string()),
+        _ => (404, r#"{"error":"not found"}"# .to_string()),
     };
 
     let _ = write_response(&mut stream, status, &resp_body).await;
@@ -295,6 +236,17 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -306,7 +258,7 @@ async fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std:
         _ => "Internal Server Error",
     };
     let response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Serna-Token\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status,
         reason,
         body.len(),

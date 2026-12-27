@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Serna Browser main window and child webviews",
+  "description": "Least-privilege capability for Serna Browser main UI shell (all sidecar processes are spawned exclusively by Rust)",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -15,47 +15,6 @@
     "core:webview:allow-webview-show",
     "core:webview:allow-webview-hide",
     "core:webview:allow-set-webview-focus",
-    "store:default",
-    "shell:allow-open",
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/serna-daemon",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/yt-dlp",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/ffmpeg",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    },
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        {
-          "name": "binaries/serna-daemon",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/yt-dlp",
-          "sidecar": true,
-          "args": true
-        },
-        {
-          "name": "binaries/ffmpeg",
-          "sidecar": true,
-          "args": true
-        }
-      ]
-    }
+    "store:default"
   ]
 }
