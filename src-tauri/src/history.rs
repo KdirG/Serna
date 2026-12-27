@@ -16,37 +16,37 @@ const VAULT_VERSION: u8 = 1;
 const MAX_HISTORY_RECORDS: usize = 5000;
 const MAX_CONTENT_CHARS: usize = 16000;
 
-/// Built-in sensitive domain/host keywords that are never indexed.
-const SENSITIVE_HOST_KEYWORDS: &[&str] = &[
+/// Built-in sensitive domains matched strictly by exact host or subdomain suffix (never substring).
+const SENSITIVE_HOST_DOMAINS: &[&str] = &[
     // Turkish & global banking / fintech
-    "garanti",
-    "isbank",
-    "akbank",
-    "yapikredi",
-    "ziraatbank",
-    "vakifbank",
-    "halkbank",
-    "qnb",
-    "finansbank",
-    "denizbank",
-    "enpara",
-    "papara",
+    "garantibbva.com.tr",
+    "garanti.com.tr",
+    "isbank.com.tr",
+    "akbank.com",
+    "yapikredi.com.tr",
+    "ziraatbank.com.tr",
+    "vakifbank.com.tr",
+    "halkbank.com.tr",
+    "qnbfinansbank.com",
+    "qnb.com.tr",
+    "denizbank.com",
+    "enpara.com",
+    "papara.com",
     "ing.com.tr",
     "teb.com.tr",
-    "kuveytturk",
-    "albaraka",
-    "paypal",
-    "stripe",
+    "kuveytturk.com.tr",
+    "albaraka.com.tr",
+    "paypal.com",
+    "stripe.com",
     "wise.com",
-    "revolut",
-    "binance",
-    "coinbase",
-    "btcturk",
-    "paribu",
+    "revolut.com",
+    "binance.com",
+    "coinbase.com",
+    "btcturk.com",
+    "paribu.com",
     // Government & health
     "turkiye.gov.tr",
-    "edevlet",
-    "enabiz",
+    "enabiz.gov.tr",
     "mhrs.gov.tr",
     "gib.gov.tr",
     "sgk.gov.tr",
@@ -57,30 +57,31 @@ const SENSITIVE_HOST_KEYWORDS: &[&str] = &[
     "outlook.office.com",
     "mail.yahoo.com",
     "proton.me",
-    "protonmail",
-    "bitwarden",
-    "1password",
-    "lastpass",
-    "dashlane",
-    "keepass",
+    "protonmail.com",
+    "bitwarden.com",
+    "1password.com",
+    "lastpass.com",
+    "dashlane.com",
 ];
 
-/// Sensitive URL path segments that indicate authentication or payment flows.
-const SENSITIVE_PATH_KEYWORDS: &[&str] = &[
-    "/login",
-    "/signin",
-    "/sign-in",
-    "/auth",
-    "/oauth",
-    "/sso",
-    "/checkout",
-    "/payment",
-    "/billing",
-    "/banking",
-    "/reset-password",
-    "/forgot-password",
-    "/2fa",
-    "/mfa",
+/// Sensitive URL path segments matched strictly by exact segment equality (e.g., `/auth` excludes
+/// `/auth/callback` but does NOT exclude `/authors`).
+const SENSITIVE_PATH_SEGMENTS: &[&str] = &[
+    "login",
+    "signin",
+    "sign-in",
+    "auth",
+    "oauth",
+    "oauth2",
+    "sso",
+    "checkout",
+    "payment",
+    "billing",
+    "banking",
+    "reset-password",
+    "forgot-password",
+    "2fa",
+    "mfa",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,11 +294,12 @@ impl HistoryVault {
     }
 
     /// Saves dirty changes to the encrypted vault file and drops the in-memory SQLite DB from RAM.
+    /// If persisting to disk fails, returns an error and preserves the in-memory DB so no data is lost.
     pub fn lock(&self) -> Result<HistoryStatus, String> {
-        let _ = self.flush_if_dirty();
+        self.flush_if_dirty()?;
         {
             let mut guard = self.inner.lock().unwrap();
-            guard.conn = None; // Immediately drops all indexed text from RAM
+            guard.conn = None; // Safe to drop RAM index only after disk persistence succeeded
             guard.locked = true;
             guard.dirty = false;
         }
@@ -317,6 +319,13 @@ impl HistoryVault {
         guard.dirty = false;
         drop(guard);
         Ok(self.status())
+    }
+
+    /// Returns true if `raw_url` matches built-in sensitive sites (banks, gov, webmail, auth paths)
+    /// or any user-excluded domain. Used by both history indexing and MCP `get_active_tab_content`.
+    pub fn is_sensitive_url(&self, raw_url: &str) -> bool {
+        let guard = self.inner.lock().unwrap();
+        check_and_extract_domain(raw_url, &guard.settings.excluded_domains).is_none()
     }
 
     /// Indexes a visited page snapshot if history is enabled, unlocked, and the URL passes privacy filters.
@@ -582,6 +591,48 @@ fn sanitize_fts_query(raw: &str) -> String {
     tokens.join(" AND ")
 }
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+
+    let ip_str = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64; // 100.64.0.0/10
+                v4.is_loopback()
+                    || v4.is_private() // covers 10.0.0.0/8, 172.16.0.0/12 (172.16-31), 192.168.0.0/16
+                    || v4.is_link_local() // 169.254.0.0/16
+                    || v4.is_unspecified()
+                    || is_cgnat
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+                v6.is_loopback() || v6.is_unspecified() || is_ula || is_link_local
+            }
+        };
+    }
+
+    false
+}
+
 /// Returns `Some(domain)` if the URL is safe to index, or `None` if excluded by privacy rules.
 pub fn check_and_extract_domain(raw_url: &str, user_excluded: &[String]) -> Option<String> {
     let parsed = Url::parse(raw_url).ok()?;
@@ -590,33 +641,28 @@ pub fn check_and_extract_domain(raw_url: &str, user_excluded: &[String]) -> Opti
         return None;
     }
     let host = parsed.host_str()?.to_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || host.ends_with(".local")
-    {
+    if is_local_or_private_host(&host) {
         return None;
     }
 
-    for kw in SENSITIVE_HOST_KEYWORDS {
-        if host.contains(kw) {
+    for domain in SENSITIVE_HOST_DOMAINS {
+        if host_matches_domain(&host, domain) {
             return None;
         }
     }
 
-    let path_lower = parsed.path().to_lowercase();
-    for pkw in SENSITIVE_PATH_KEYWORDS {
-        if path_lower.contains(pkw) {
-            return None;
+    if let Some(segments) = parsed.path_segments() {
+        for seg in segments {
+            let seg_lower = seg.to_ascii_lowercase();
+            if SENSITIVE_PATH_SEGMENTS.iter().any(|&s| s == seg_lower) {
+                return None;
+            }
         }
     }
 
     for ex in user_excluded {
         let ex_norm = normalize_domain(ex);
-        if !ex_norm.is_empty() && (host == ex_norm || host.ends_with(&format!(".{}", ex_norm))) {
+        if !ex_norm.is_empty() && host_matches_domain(&host, &ex_norm) {
             return None;
         }
     }
@@ -875,10 +921,37 @@ mod tests {
 
     #[test]
     fn test_privacy_exclusions() {
+        // Sensitive domains (exact + subdomain suffix)
         assert!(check_and_extract_domain("https://sub.garantibbva.com.tr/home", &[]).is_none());
         assert!(check_and_extract_domain("https://giris.turkiye.gov.tr/Giris/", &[]).is_none());
+        // Unrelated domain merely containing "garanti" as a substring MUST NOT be falsely excluded
+        assert_eq!(
+            check_and_extract_domain("https://garantili-urunler.example.com/blog", &[]),
+            Some("garantili-urunler.example.com".to_string())
+        );
+
+        // Path segment matching: `/login` and `/auth/callback` excluded, `/authors` allowed
         assert!(check_and_extract_domain("https://example.com/login", &[]).is_none());
+        assert!(check_and_extract_domain("https://example.com/auth/callback", &[]).is_none());
+        assert_eq!(
+            check_and_extract_domain("https://example.com/authors/ada", &[]),
+            Some("example.com".to_string())
+        );
+
+        // Private & local IP ranges including 172.16.0.0/12, 10.0.0.0/8, 192.168.0.0/16, link-local, IPv6 ULA
         assert!(check_and_extract_domain("http://127.0.0.1:8080/test", &[]).is_none());
+        assert!(check_and_extract_domain("http://172.16.0.1/admin", &[]).is_none());
+        assert!(check_and_extract_domain("http://172.31.255.10/dashboard", &[]).is_none());
+        assert!(check_and_extract_domain("http://192.168.1.1/", &[]).is_none());
+        assert!(check_and_extract_domain("http://10.0.0.5/", &[]).is_none());
+        assert!(check_and_extract_domain("http://169.254.169.254/latest", &[]).is_none());
+        assert!(check_and_extract_domain("http://[fc00::1]/", &[]).is_none());
+        // Public IP outside 172.16-31 (e.g. 172.32.0.1) is allowed
+        assert_eq!(
+            check_and_extract_domain("http://172.32.0.1/docs", &[]),
+            Some("172.32.0.1".to_string())
+        );
+
         assert_eq!(
             check_and_extract_domain("https://doc.rust-lang.org/book/", &[]),
             Some("doc.rust-lang.org".to_string())
@@ -935,6 +1008,30 @@ mod tests {
         let hits2 = vault2.search("sistem", 10).unwrap();
         assert_eq!(hits2.len(), 1);
         assert_eq!(hits2[0].url, "https://rust-lang.org/learn");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_lock_preserves_ram_on_flush_error() {
+        let tmp_dir = std::env::temp_dir().join(format!("serna-vault-err-{}", uuid::Uuid::new_v4()));
+        let vault = HistoryVault::with_dir(tmp_dir.clone());
+        vault.set_enabled(true).unwrap();
+        vault.record_page(
+            "https://doc.rust-lang.org/std/",
+            "Rust Std",
+            "Important unsaved research notes in memory.",
+            false,
+        );
+
+        // Force flush failure by replacing history.vault.tmp with a directory
+        std::fs::create_dir_all(tmp_dir.join("history.vault.tmp")).unwrap();
+
+        let lock_res = vault.lock();
+        assert!(lock_res.is_err(), "lock must return Err when disk flush fails");
+        assert!(!vault.status().locked, "vault must remain unlocked so RAM data is not lost");
+        let hits = vault.search("unsaved", 10).unwrap();
+        assert_eq!(hits.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
