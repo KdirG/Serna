@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"serna-daemon/internal/adblock"
@@ -12,6 +13,7 @@ import (
 	"serna-daemon/internal/doh"
 	"serna-daemon/internal/mcp"
 	"serna-daemon/internal/proxy"
+	"serna-daemon/internal/sec"
 )
 
 const (
@@ -28,15 +30,26 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Never run unauthenticated: fall back to CSPRNG tokens if launched standalone.
+	bridgeToken := strings.TrimSpace(os.Getenv("SERNA_BRIDGE_TOKEN"))
+	if bridgeToken == "" {
+		bridgeToken = sec.RandomToken()
+		log.Println("[serna-daemon] SERNA_BRIDGE_TOKEN not set; generated ephemeral control/bridge token")
+	}
+	mcpToken := strings.TrimSpace(os.Getenv("SERNA_MCP_TOKEN"))
+	if mcpToken == "" {
+		mcpToken = sec.RandomToken()
+		log.Println("[serna-daemon] SERNA_MCP_TOKEN not set; generated ephemeral MCP token")
+	}
+
 	blocker := adblock.New()
-	blocker.LoadOrRefreshExternalAsync()
+	blocker.StartPeriodicRefresh(ctx)
 	resolver := doh.New()
 
 	proxySrv := proxy.NewServer(socks5Addr, blocker, resolver)
-	control.Start(ctx, controlAPIAddr, proxySrv)
+	control.Start(ctx, controlAPIAddr, bridgeToken, proxySrv)
 
-	bridgeToken := os.Getenv("SERNA_BRIDGE_TOKEN")
-	mcpSrv := mcp.NewServer(mcpSSEAddr, tauriBridgeAddr, bridgeToken, proxySrv)
+	mcpSrv := mcp.NewServer(mcpSSEAddr, tauriBridgeAddr, bridgeToken, mcpToken, proxySrv)
 	mcpSrv.Start(ctx)
 
 	if err := proxySrv.ListenAndServe(ctx); err != nil {

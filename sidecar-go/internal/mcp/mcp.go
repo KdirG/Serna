@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"serna-daemon/internal/proxy"
+	"serna-daemon/internal/sec"
 )
 
 type jsonRPCRequest struct {
@@ -42,41 +45,73 @@ type session struct {
 	send chan []byte
 }
 
-// Server exposes a lightweight Model Context Protocol (MCP) SSE server on 127.0.0.1:10810.
+// Server exposes a token-authenticated Model Context Protocol (MCP) SSE server on 127.0.0.1:10810.
 type Server struct {
 	addr        string
+	port        string
 	tauriBridge string
 	bridgeToken string
+	mcpToken    string
 	proxySrv    *proxy.Server
 	httpClient  *http.Client
 	mu          sync.RWMutex
 	sessions    map[string]*session
 }
 
-func NewServer(addr, tauriBridge, bridgeToken string, proxySrv *proxy.Server) *Server {
+func NewServer(addr, tauriBridge, bridgeToken, mcpToken string, proxySrv *proxy.Server) *Server {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		port = "10810"
+	}
 	return &Server{
 		addr:        addr,
+		port:        port,
 		tauriBridge: tauriBridge,
 		bridgeToken: bridgeToken,
+		mcpToken:    mcpToken,
 		proxySrv:    proxySrv,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 		sessions:    make(map[string]*session),
 	}
 }
 
-func (s *Server) Start(ctx context.Context) *http.Server {
+// Handler returns the hardened HTTP handler for the MCP server (exported for testing).
+// Enforces strict Host check, rejects ANY browser Origin header (no CORS *), and requires mcpToken.
+func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/sse", s.handleSSE)
-	mux.HandleFunc("/message", s.handleMessage)
+	mux.HandleFunc("/sse", s.guard(s.handleSSE))
+	mux.HandleFunc("/message", s.guard(s.handleMessage))
+	return mux
+}
 
+func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !sec.ValidLocalHost(r, s.port) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		// Browser pages must never access the MCP server directly.
+		if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if !sec.ConstantTimeEqual(sec.ExtractToken(r), s.mcpToken) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) Start(ctx context.Context) *http.Server {
 	httpSrv := &http.Server{
 		Addr:              s.addr,
-		Handler:           mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
-		log.Printf("[mcp] SSE server listening on http://%s/sse", s.addr)
+		log.Printf("[mcp] authenticated SSE server listening on http://%s/sse", s.addr)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("[mcp] server error: %v", err)
 		}
@@ -102,7 +137,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	sid := newSessionID()
 	sess := &session{
@@ -142,13 +176,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
