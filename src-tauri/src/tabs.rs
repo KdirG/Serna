@@ -256,6 +256,16 @@ impl TabManager {
         self.inner.lock().unwrap().active_tab_id.clone()
     }
 
+    pub fn tab_title(&self, tab_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .find(|t| t.info.id == tab_id)
+            .map(|t| t.info.title.clone())
+    }
+
     pub fn is_sidebar_open(&self) -> bool {
         self.inner.lock().unwrap().sidebar_open
     }
@@ -483,9 +493,9 @@ impl TabManager {
     ) {
         use webview2_com::{
             take_pwstr, ContainsFullScreenElementChangedEventHandler,
-            WebMessageReceivedEventHandler,
+            WebMessageReceivedEventHandler, WebResourceResponseReceivedEventHandler,
         };
-        use windows_core::{BOOL, PWSTR};
+        use windows_core::{Interface, BOOL, HSTRING, PWSTR};
 
         let app_msg = app.clone();
         let tm_msg = self.clone();
@@ -495,6 +505,10 @@ impl TabManager {
         let app_fs = app.clone();
         let tm_fs = self.clone();
         let tab_id_fs = bound_tab_id.to_string();
+
+        let app_net = app.clone();
+        let tm_net = self.clone();
+        let tab_id_net = bound_tab_id.to_string();
 
         let _ = webview.with_webview(move |platform_wv| unsafe {
             let controller = platform_wv.controller();
@@ -535,6 +549,66 @@ impl TabManager {
                     },
                 ));
                 let _ = core_wv.add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token);
+
+                // Native network-level stream sniffer (captures cross-origin iframes & extensionless HLS/DASH Content-Types)
+                if let Ok(core_wv2) = core_wv.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2>() {
+                    let mut net_token = 0i64;
+                    let net_handler = WebResourceResponseReceivedEventHandler::create(Box::new(
+                        move |_sender, args| {
+                            if let Some(args) = args {
+                                if let (Ok(req), Ok(resp)) = (args.Request(), args.Response()) {
+                                    let mut uri_raw = PWSTR::null();
+                                    if req.Uri(&mut uri_raw).is_ok() {
+                                        let uri = take_pwstr(uri_raw);
+                                        let mut content_type = String::new();
+                                        if let Ok(resp_headers) = resp.Headers() {
+                                            let mut ct_raw = PWSTR::null();
+                                            let ct_name = HSTRING::from("Content-Type");
+                                            if resp_headers.GetHeader(&ct_name, &mut ct_raw).is_ok() {
+                                                content_type = take_pwstr(ct_raw);
+                                            }
+                                        }
+
+                                        if let Some(kind) = classify_network_media_stream(&uri, &content_type) {
+                                            let mut referer = String::new();
+                                            let mut cookie = String::new();
+                                            if let Ok(req_headers) = req.Headers() {
+                                                let mut ref_raw = PWSTR::null();
+                                                let ref_name = HSTRING::from("Referer");
+                                                if req_headers.GetHeader(&ref_name, &mut ref_raw).is_ok() {
+                                                    referer = take_pwstr(ref_raw);
+                                                }
+                                                let mut ck_raw = PWSTR::null();
+                                                let ck_name = HSTRING::from("Cookie");
+                                                if req_headers.GetHeader(&ck_name, &mut ck_raw).is_ok() {
+                                                    cookie = take_pwstr(ck_raw);
+                                                }
+                                            }
+
+                                            let page_title = tm_net
+                                                .tab_title(&tab_id_net)
+                                                .unwrap_or_default();
+
+                                            tm_net.record_stream(
+                                                &app_net,
+                                                DetectedStream {
+                                                    tab_id: tab_id_net.clone(),
+                                                    url: uri,
+                                                    kind,
+                                                    referer,
+                                                    cookie: truncate_chars(&cookie, MAX_COOKIE_CHARS),
+                                                    page_title: truncate_chars(&page_title, MAX_TITLE_CHARS),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let _ = core_wv2.add_WebResourceResponseReceived(&net_handler, &mut net_token);
+                }
             }
         });
     }
@@ -1007,6 +1081,79 @@ impl TabManager {
     }
 }
 
+/// Classifies a network HTTP/HTTPS response into a downloadable media stream kind
+/// (`m3u8`, `mpd`, `mp4`, `webm`) by inspecting BOTH URL patterns and response `Content-Type`.
+/// Captures cross-origin iframe players and extensionless HLS/DASH playlists while ignoring
+/// individual segments (`.ts`, `.m4s`), subtitles, images, scripts, and styles.
+pub fn classify_network_media_stream(raw_url: &str, content_type: &str) -> Option<String> {
+    if !is_valid_http_url(raw_url) {
+        return None;
+    }
+    let lower_url = raw_url.to_ascii_lowercase();
+    let path_only = lower_url
+        .split('?')
+        .next()
+        .unwrap_or(&lower_url)
+        .split('#')
+        .next()
+        .unwrap_or(&lower_url);
+
+    // Ignore static assets & individual HLS/DASH media segments
+    const IGNORED_EXTS: &[&str] = &[
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico", ".css", ".js", ".mjs",
+        ".woff", ".woff2", ".ttf", ".ts", ".m4s", ".m4a", ".vtt", ".srt", ".key",
+    ];
+    if IGNORED_EXTS.iter().any(|ext| path_only.ends_with(ext)) {
+        return None;
+    }
+
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    // 1. Authoritative Content-Type detection (catches extensionless / obfuscated player URLs)
+    if ct == "application/vnd.apple.mpegurl"
+        || ct == "application/x-mpegurl"
+        || ct == "audio/mpegurl"
+        || ct == "audio/x-mpegurl"
+    {
+        return Some("m3u8".to_string());
+    }
+    if ct == "application/dash+xml" {
+        return Some("mpd".to_string());
+    }
+    if ct == "video/mp4" {
+        return Some("mp4".to_string());
+    }
+    if ct == "video/webm" {
+        return Some("webm".to_string());
+    }
+
+    // 2. URL extension / query fallback (some CDNs serve .m3u8/.mpd as text/plain or octet-stream)
+    if path_only.ends_with(".m3u8")
+        || lower_url.contains(".m3u8?")
+        || lower_url.contains("mpegurl")
+        || lower_url.contains("format=m3u8")
+        || lower_url.contains("type=m3u8")
+    {
+        return Some("m3u8".to_string());
+    }
+    if path_only.ends_with(".mpd") || lower_url.contains(".mpd?") {
+        return Some("mpd".to_string());
+    }
+    if path_only.ends_with(".mp4") || lower_url.contains(".mp4?") {
+        return Some("mp4".to_string());
+    }
+    if path_only.ends_with(".webm") || lower_url.contains(".webm?") {
+        return Some("webm".to_string());
+    }
+
+    None
+}
+
 fn compute_bounds_for_size(
     win_w: f64,
     win_h: f64,
@@ -1246,6 +1393,52 @@ fn handle_untrusted_webview_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_network_stream_classifier_handles_content_types_and_ignores_segments() {
+        // Extensionless HLS playlist served from cross-origin embed player
+        assert_eq!(
+            classify_network_media_stream(
+                "https://cdn.player.example/stream/9f8a7b6c?token=xyz",
+                "application/vnd.apple.mpegurl; charset=utf-8"
+            ),
+            Some("m3u8".to_string())
+        );
+        // Extensionless DASH manifest
+        assert_eq!(
+            classify_network_media_stream(
+                "https://cdn.player.example/manifest",
+                "application/dash+xml"
+            ),
+            Some("mpd".to_string())
+        );
+        // HLS served as text/plain
+        assert_eq!(
+            classify_network_media_stream(
+                "https://edge.cdn.example/hls/master.m3u8?e=123",
+                "text/plain"
+            ),
+            Some("m3u8".to_string())
+        );
+        // Direct MP4 video
+        assert_eq!(
+            classify_network_media_stream("https://cdn.example/v/1080", "video/mp4"),
+            Some("mp4".to_string())
+        );
+        // Segments & static assets must be ignored
+        assert_eq!(
+            classify_network_media_stream("https://edge.cdn.example/seg001.ts", "video/mp2t"),
+            None
+        );
+        assert_eq!(
+            classify_network_media_stream("https://edge.cdn.example/chunk.m4s", "video/iso.segment"),
+            None
+        );
+        assert_eq!(
+            classify_network_media_stream("https://edge.cdn.example/poster.jpg", "image/jpeg"),
+            None
+        );
+    }
 
     #[test]
     fn test_fullscreen_bounds_cover_top_chrome_and_sidebar() {
