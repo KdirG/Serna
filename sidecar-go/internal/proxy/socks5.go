@@ -197,17 +197,28 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 }
 
 func (s *Server) dialAndRelay(cc *ConnContext) error {
-	target := cc.TargetAddr()
+	targets := cc.TargetAddrs()
 	dialUpstream := func(dctx context.Context) (net.Conn, error) {
-		dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-		conn, err := dialer.DialContext(dctx, "tcp", target)
-		if err != nil {
-			return nil, err
+		perAttemptTimeout := 8 * time.Second
+		if len(targets) > 1 {
+			perAttemptTimeout = 4 * time.Second
 		}
-		if tcpUp, ok := conn.(*net.TCPConn); ok {
-			_ = tcpUp.SetNoDelay(true)
+		var lastErr error
+		for _, target := range targets {
+			if dctx.Err() != nil {
+				return nil, dctx.Err()
+			}
+			dialer := &net.Dialer{Timeout: perAttemptTimeout, KeepAlive: 30 * time.Second}
+			conn, err := dialer.DialContext(dctx, "tcp", target)
+			if err == nil {
+				if tcpUp, ok := conn.(*net.TCPConn); ok {
+					_ = tcpUp.SetNoDelay(true)
+				}
+				return conn, nil
+			}
+			lastErr = err
 		}
-		return conn, nil
+		return nil, lastErr
 	}
 
 	var upstream net.Conn

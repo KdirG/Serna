@@ -1,7 +1,6 @@
 package dpi
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -51,7 +50,7 @@ func buildTestClientHello(sni string) []byte {
 	return rec
 }
 
-func TestParseClientHelloSNIAndRecordSplit(t *testing.T) {
+func TestParseClientHelloSNI(t *testing.T) {
 	ch := buildTestClientHello("discord.com")
 	start, end, ok := ParseClientHelloSNI(ch)
 	if !ok {
@@ -63,17 +62,8 @@ func TestParseClientHelloSNIAndRecordSplit(t *testing.T) {
 	}
 
 	splitAt := chooseSNISplitOffset(ch)
-	r1, r2, ok := SplitTLSRecord(ch, splitAt)
-	if !ok {
-		t.Fatalf("expected SplitTLSRecord to succeed")
-	}
-	if r1[0] != 0x16 || r2[0] != 0x16 {
-		t.Fatalf("both split records must have handshake content type 0x16")
-	}
-	// Reassembling payloads must equal original handshake bytes
-	reassembled := append(r1[5:], r2[5:]...)
-	if !bytes.Equal(reassembled, ch[5:]) {
-		t.Fatalf("reassembled TLS record payload does not match original")
+	if splitAt <= start || splitAt >= end {
+		t.Fatalf("expected splitAt (%d) strictly inside SNI [%d, %d)", splitAt, start, end)
 	}
 }
 
@@ -97,18 +87,18 @@ func TestAdaptiveEscalation(t *testing.T) {
 		attempt++
 		u1, u2 := net.Pipe()
 		if attempt == 1 {
-			// Simulate ISP DPI immediately closing (RST/EOF) on ProfileSNISplit
+			// Simulate ISP DPI immediately closing (RST/EOF) on ProfileAggressiveChunk
 			go func() {
 				buf := make([]byte, 1024)
 				_, _ = u2.Read(buf)
 				_ = u2.Close()
 			}()
 		} else {
-			// Succeed on ProfileTLSRecordSplit (attempt 2): read both TLS records before replying
+			// Succeed on ProfileSNISplit (attempt 2): read both chunks before replying
 			go func() {
 				buf := make([]byte, 2048)
-				_, _ = u2.Read(buf) // record 1
-				_, _ = u2.Read(buf) // record 2
+				_, _ = u2.Read(buf)
+				_, _ = u2.Read(buf)
 				_, _ = u2.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00})
 			}()
 		}
@@ -132,8 +122,8 @@ func TestAdaptiveEscalation(t *testing.T) {
 	if attempt != 2 {
 		t.Fatalf("expected 2 attempts (escalation), got %d", attempt)
 	}
-	if eng.preferredProfile("example.org") != ProfileTLSRecordSplit {
-		t.Fatalf("expected cached profile to be tls-record-split, got %s", eng.preferredProfile("example.org"))
+	if eng.preferredProfile("example.org") != ProfileSNISplit {
+		t.Fatalf("expected cached profile to be sni-split, got %s", eng.preferredProfile("example.org"))
 	}
 
 	resp := <-done

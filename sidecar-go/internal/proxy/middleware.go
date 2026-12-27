@@ -21,6 +21,7 @@ type ConnContext struct {
 	Host          string
 	Port          int
 	DialAddr      string
+	DialAddrs     []string
 	ReplySent     bool
 	CustomConnect func(dialFn dpi.DialFunc) (net.Conn, error)
 	Values        map[string]any
@@ -41,10 +42,21 @@ func (c *ConnContext) ReplySOCKS5(code byte) error {
 
 // TargetAddr returns DialAddr if overridden by a middleware (e.g., DoH), otherwise host:port.
 func (c *ConnContext) TargetAddr() string {
+	if len(c.DialAddrs) > 0 {
+		return c.DialAddrs[0]
+	}
 	if c.DialAddr != "" {
 		return c.DialAddr
 	}
 	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+}
+
+// TargetAddrs returns all candidate upstream addresses (supports multi-IP DoH failover).
+func (c *ConnContext) TargetAddrs() []string {
+	if len(c.DialAddrs) > 0 {
+		return c.DialAddrs
+	}
+	return []string{c.TargetAddr()}
 }
 
 func runMiddlewareChain(ctx *ConnContext, middlewares []ConnMiddleware, terminal func(*ConnContext) error) error {
@@ -91,14 +103,20 @@ func NewDPIShieldMiddleware(enabled *atomic.Bool, resolver *doh.Resolver, engine
 
 		if resolver != nil {
 			resolveCtx, cancel := context.WithTimeout(ctx.Ctx, 8*time.Second)
-			ip, err := resolver.Resolve(resolveCtx, ctx.Host)
+			ips, err := resolver.ResolveAll(resolveCtx, ctx.Host)
 			cancel()
-			if err != nil || ip == "" {
+			if err != nil || len(ips) == 0 {
 				// Fail-closed: never fall back to unencrypted ISP DNS when DPI Shield is ON.
 				log.Printf("[dpi-mw] fail-closed DoH error for %s: %v", ctx.Host, err)
 				return ctx.ReplySOCKS5(0x04)
 			}
-			ctx.DialAddr = net.JoinHostPort(ip, strconv.Itoa(ctx.Port))
+			portStr := strconv.Itoa(ctx.Port)
+			addrs := make([]string, 0, len(ips))
+			for _, ip := range ips {
+				addrs = append(addrs, net.JoinHostPort(ip, portStr))
+			}
+			ctx.DialAddrs = addrs
+			ctx.DialAddr = addrs[0]
 		}
 
 		if ctx.Port == 443 && engine != nil {

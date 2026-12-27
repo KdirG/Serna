@@ -19,6 +19,9 @@ import (
 const (
 	qtypeA    uint16 = 1
 	qtypeAAAA uint16 = 28
+
+	defaultMaxCacheEntries = 2048
+	cacheSweepInterval     = 5 * time.Minute
 )
 
 var (
@@ -28,7 +31,7 @@ var (
 )
 
 type cacheEntry struct {
-	ip        string
+	ips       []string
 	expiresAt time.Time
 }
 
@@ -41,14 +44,16 @@ type providerState struct {
 }
 
 // Resolver resolves hostnames using a pool of bootstrap-IP RFC 8484 DoH providers
-// with automatic health tracking, failover, TTL caching, and fail-closed semantics.
+// with multi-IP responses, automatic health tracking, failover, bounded TTL caching, and fail-closed semantics.
 type Resolver struct {
 	client *http.Client
 
-	mu             sync.RWMutex
-	cache          map[string]cacheEntry
-	providers      []*providerState
-	activeProvider string
+	mu              sync.RWMutex
+	cache           map[string]cacheEntry
+	maxCacheEntries int
+	lastSweep       time.Time
+	providers       []*providerState
+	activeProvider  string
 }
 
 // New creates a Multi-DoH Resolver using IP-SAN bootstrap endpoints (zero system DNS dependency).
@@ -90,9 +95,11 @@ func NewWithProviders(list []struct{ Name, Endpoint string }) *Resolver {
 				ForceAttemptHTTP2:   true,
 			},
 		},
-		cache:          make(map[string]cacheEntry),
-		providers:      provs,
-		activeProvider: active,
+		cache:           make(map[string]cacheEntry),
+		maxCacheEntries: defaultMaxCacheEntries,
+		lastSweep:       time.Now(),
+		providers:       provs,
+		activeProvider:  active,
 	}
 }
 
@@ -103,60 +110,87 @@ func (r *Resolver) ActiveProvider() string {
 	return r.activeProvider
 }
 
-// Resolve returns an IPv4 (or IPv6) address for host using the DoH provider pool.
-// It is strictly fail-closed: it never silently falls back to unencrypted system DNS.
+// CacheLen returns the current number of entries in the DNS cache.
+func (r *Resolver) CacheLen() int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.cache)
+}
+
+// Resolve returns the first resolved IP address for host (convenience wrapper over ResolveAll).
 func (r *Resolver) Resolve(ctx context.Context, host string) (string, error) {
+	ips, err := r.ResolveAll(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", err
+	}
+	return ips[0], nil
+}
+
+// ResolveAll returns all resolved IPv4 (or IPv6) addresses for host using the DoH provider pool.
+// It is strictly fail-closed: it never silently falls back to unencrypted system DNS.
+func (r *Resolver) ResolveAll(ctx context.Context, host string) ([]string, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
-		return "", errors.New("doh: empty host")
+		return nil, errors.New("doh: empty host")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return host, nil
+		return []string{host}, nil
 	}
 
+	now := time.Now()
 	r.mu.RLock()
-	if entry, ok := r.cache[host]; ok && time.Now().Before(entry.expiresAt) {
-		r.mu.RUnlock()
-		return entry.ip, nil
-	}
+	entry, ok := r.cache[host]
 	r.mu.RUnlock()
+	if ok {
+		if now.Before(entry.expiresAt) {
+			out := make([]string, len(entry.ips))
+			copy(out, entry.ips)
+			return out, nil
+		}
+		// Lazy delete of expired entry
+		r.mu.Lock()
+		if cur, still := r.cache[host]; still && !now.Before(cur.expiresAt) {
+			delete(r.cache, host)
+		}
+		r.mu.Unlock()
+	}
 
 	ordered := r.orderedProviders()
 	if len(ordered) == 0 {
-		return "", ErrAllProviders
+		return nil, ErrAllProviders
 	}
 
 	var lastErr error
 	for _, prov := range ordered {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 
 		start := time.Now()
-		ip, ttl, err := r.queryProvider(ctx, prov, host, qtypeA)
-		if err == nil && ip != "" {
+		ips, ttl, err := r.queryProvider(ctx, prov, host, qtypeA)
+		if err == nil && len(ips) > 0 {
 			r.markHealthy(prov, time.Since(start))
-			r.putCache(host, ip, ttl)
-			return ip, nil
+			r.putCache(host, ips, ttl)
+			return ips, nil
 		}
 
 		// Authoritative NXDOMAIN from a healthy provider — no need to fail over.
 		if errors.Is(err, ErrNXDomain) {
 			r.markHealthy(prov, time.Since(start))
-			return "", fmt.Errorf("doh: %s: %w", host, ErrNXDomain)
+			return nil, fmt.Errorf("doh: %s: %w", host, ErrNXDomain)
 		}
 
 		// Provider responded cleanly with no A record — try AAAA on the same provider.
 		if errors.Is(err, ErrNoRecord) {
-			ip6, ttl6, err6 := r.queryProvider(ctx, prov, host, qtypeAAAA)
-			if err6 == nil && ip6 != "" {
+			ips6, ttl6, err6 := r.queryProvider(ctx, prov, host, qtypeAAAA)
+			if err6 == nil && len(ips6) > 0 {
 				r.markHealthy(prov, time.Since(start))
-				r.putCache(host, ip6, ttl6)
-				return ip6, nil
+				r.putCache(host, ips6, ttl6)
+				return ips6, nil
 			}
 			if errors.Is(err6, ErrNoRecord) || errors.Is(err6, ErrNXDomain) {
 				r.markHealthy(prov, time.Since(start))
-				return "", fmt.Errorf("doh: no A/AAAA record for %s", host)
+				return nil, fmt.Errorf("doh: no A/AAAA record for %s", host)
 			}
 			err = err6
 		}
@@ -167,9 +201,9 @@ func (r *Resolver) Resolve(ctx context.Context, host string) (string, error) {
 	}
 
 	if lastErr != nil {
-		return "", fmt.Errorf("%w: %v", ErrAllProviders, lastErr)
+		return nil, fmt.Errorf("%w: %v", ErrAllProviders, lastErr)
 	}
-	return "", ErrAllProviders
+	return nil, ErrAllProviders
 }
 
 func (r *Resolver) orderedProviders() []*providerState {
@@ -226,10 +260,10 @@ func (r *Resolver) markFailed(p *providerState, err error) {
 	r.mu.Unlock()
 }
 
-func (r *Resolver) queryProvider(ctx context.Context, prov *providerState, host string, qtype uint16) (string, int, error) {
+func (r *Resolver) queryProvider(ctx context.Context, prov *providerState, host string, qtype uint16) ([]string, int, error) {
 	wireReq, err := buildDNSQuery(host, qtype)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 
 	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
@@ -237,36 +271,80 @@ func (r *Resolver) queryProvider(ctx context.Context, prov *providerState, host 
 
 	req, err := http.NewRequestWithContext(qctx, http.MethodPost, prov.endpoint, bytes.NewReader(wireReq))
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, fmt.Errorf("doh http status %d from %s", resp.StatusCode, prov.name)
+		return nil, 0, fmt.Errorf("doh http status %d from %s", resp.StatusCode, prov.name)
 	}
 
 	wireResp, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
-		return "", 0, err
+		return nil, 0, err
 	}
 
 	return parseDNSResponse(wireResp, qtype)
 }
 
-func (r *Resolver) putCache(host, ip string, ttl int) {
+func (r *Resolver) putCache(host string, ips []string, ttl int) {
+	now := time.Now()
+	stored := make([]string, len(ips))
+	copy(stored, ips)
+
 	r.mu.Lock()
-	r.cache[host] = cacheEntry{
-		ip:        ip,
-		expiresAt: time.Now().Add(time.Duration(ttl) * time.Second),
+	defer r.mu.Unlock()
+
+	if len(r.cache) >= r.maxCacheEntries || now.Sub(r.lastSweep) >= cacheSweepInterval {
+		r.evictExpiredLocked(now)
 	}
-	r.mu.Unlock()
+	if len(r.cache) >= r.maxCacheEntries {
+		r.evictOldestLocked(len(r.cache) - r.maxCacheEntries + 1)
+	}
+
+	r.cache[host] = cacheEntry{
+		ips:       stored,
+		expiresAt: now.Add(time.Duration(ttl) * time.Second),
+	}
+}
+
+func (r *Resolver) evictExpiredLocked(now time.Time) {
+	for k, v := range r.cache {
+		if !now.Before(v.expiresAt) {
+			delete(r.cache, k)
+		}
+	}
+	r.lastSweep = now
+}
+
+func (r *Resolver) evictOldestLocked(count int) {
+	if count <= 0 || len(r.cache) == 0 {
+		return
+	}
+	type item struct {
+		key       string
+		expiresAt time.Time
+	}
+	items := make([]item, 0, len(r.cache))
+	for k, v := range r.cache {
+		items = append(items, item{key: k, expiresAt: v.expiresAt})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].expiresAt.Before(items[j].expiresAt)
+	})
+	if count > len(items) {
+		count = len(items)
+	}
+	for i := 0; i < count; i++ {
+		delete(r.cache, items[i].key)
+	}
 }
 
 // buildDNSQuery encodes a standard RFC 1035 / RFC 8484 DNS query packet.
@@ -274,7 +352,6 @@ func buildDNSQuery(host string, qtype uint16) ([]byte, error) {
 	labels := strings.Split(host, ".")
 	buf := make([]byte, 0, 64)
 
-	// Header: ID=0 (RFC 8484 §4.1), Flags=0x0100 (RD=1), QDCOUNT=1
 	buf = append(buf,
 		0x00, 0x00, // ID
 		0x01, 0x00, // Flags: standard query, recursion desired
@@ -294,25 +371,24 @@ func buildDNSQuery(host string, qtype uint16) ([]byte, error) {
 		buf = append(buf, byte(len(label)))
 		buf = append(buf, label...)
 	}
-	buf = append(buf, 0x00) // Root label terminator
+	buf = append(buf, 0x00)
 
-	// QTYPE and QCLASS (IN = 1)
 	buf = append(buf, byte(qtype>>8), byte(qtype), 0x00, 0x01)
 	return buf, nil
 }
 
-// parseDNSResponse parses an RFC 1035 DNS wire response and extracts the first matching IP and clamped TTL.
-func parseDNSResponse(msg []byte, wantType uint16) (string, int, error) {
+// parseDNSResponse parses an RFC 1035 DNS wire response and extracts all matching IPs and minimum clamped TTL.
+func parseDNSResponse(msg []byte, wantType uint16) ([]string, int, error) {
 	if len(msg) < 12 {
-		return "", 0, errors.New("doh: truncated dns header")
+		return nil, 0, errors.New("doh: truncated dns header")
 	}
 
 	rcode := msg[3] & 0x0F
 	if rcode == 3 {
-		return "", 0, ErrNXDomain
+		return nil, 0, ErrNXDomain
 	}
 	if rcode != 0 {
-		return "", 0, fmt.Errorf("doh: dns rcode %d", rcode)
+		return nil, 0, fmt.Errorf("doh: dns rcode %d", rcode)
 	}
 
 	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
@@ -322,47 +398,63 @@ func parseDNSResponse(msg []byte, wantType uint16) (string, int, error) {
 	for i := 0; i < qdCount; i++ {
 		next, err := skipDNSName(msg, offset)
 		if err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
-		offset = next + 4 // QTYPE (2) + QCLASS (2)
+		offset = next + 4
 		if offset > len(msg) {
-			return "", 0, errors.New("doh: truncated question")
+			return nil, 0, errors.New("doh: truncated question")
 		}
 	}
+
+	var ips []string
+	seen := make(map[string]struct{})
+	minTTL := 600
 
 	for i := 0; i < anCount; i++ {
 		next, err := skipDNSName(msg, offset)
 		if err != nil {
-			return "", 0, err
+			return nil, 0, err
 		}
 		offset = next
 		if offset+10 > len(msg) {
-			return "", 0, errors.New("doh: truncated answer header")
+			return nil, 0, errors.New("doh: truncated answer header")
 		}
 
 		rtype := binary.BigEndian.Uint16(msg[offset : offset+2])
-		// rclass := binary.BigEndian.Uint16(msg[offset+2 : offset+4])
 		ttl := int(binary.BigEndian.Uint32(msg[offset+4 : offset+8]))
 		rdlen := int(binary.BigEndian.Uint16(msg[offset+8 : offset+10]))
 		offset += 10
 
 		if offset+rdlen > len(msg) {
-			return "", 0, errors.New("doh: truncated rdata")
+			return nil, 0, errors.New("doh: truncated rdata")
 		}
 		rdata := msg[offset : offset+rdlen]
 		offset += rdlen
 
 		if rtype == wantType {
+			var ipStr string
 			if wantType == qtypeA && rdlen == 4 {
-				return net.IP(rdata).String(), clampTTL(ttl), nil
+				ipStr = net.IP(rdata).String()
+			} else if wantType == qtypeAAAA && rdlen == 16 {
+				ipStr = net.IP(rdata).String()
 			}
-			if wantType == qtypeAAAA && rdlen == 16 {
-				return net.IP(rdata).String(), clampTTL(ttl), nil
+			if ipStr != "" {
+				if _, dup := seen[ipStr]; !dup {
+					seen[ipStr] = struct{}{}
+					ips = append(ips, ipStr)
+				}
+				cTTL := clampTTL(ttl)
+				if cTTL < minTTL {
+					minTTL = cTTL
+				}
 			}
 		}
 	}
 
-	return "", 0, ErrNoRecord
+	if len(ips) == 0 {
+		return nil, 0, ErrNoRecord
+	}
+	return ips, minTTL, nil
 }
 
 func skipDNSName(msg []byte, offset int) (int, error) {
@@ -374,7 +466,6 @@ func skipDNSName(msg []byte, offset int) (int, error) {
 		if length == 0 {
 			return offset + 1, nil
 		}
-		// Compression pointer (top 2 bits = 11)
 		if length&0xC0 == 0xC0 {
 			if offset+2 > len(msg) {
 				return 0, errors.New("doh: truncated compression pointer")
