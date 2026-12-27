@@ -23,7 +23,7 @@ pub struct DownloadJobRequest {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgressEvent {
     pub id: String,
     pub url: String,
@@ -35,6 +35,12 @@ pub struct DownloadProgressEvent {
     pub message: String,
     pub output_dir: String,
     pub file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDownload {
+    meta: DownloadProgressEvent,
+    referer: Option<String>,
 }
 
 struct DownloadEntry {
@@ -71,15 +77,59 @@ impl DownloadManager {
     pub fn new() -> Self {
         let download_dir = load_saved_download_dir().unwrap_or_else(default_download_dir);
         let _ = std::fs::create_dir_all(&download_dir);
+        let mut entries = HashMap::new();
+        let mut order = Vec::new();
+        for mut item in load_persisted_downloads() {
+            // Any download that was in-flight when the app exited becomes resumable ("paused")
+            if matches!(
+                item.meta.status.as_str(),
+                "queued" | "starting" | "downloading" | "processing"
+            ) {
+                item.meta.status = "paused".to_string();
+                item.meta.message = "Interrupted on exit — click Resume to continue".to_string();
+            }
+            let id = item.meta.id.clone();
+            order.push(id.clone());
+            entries.insert(
+                id,
+                DownloadEntry {
+                    meta: item.meta,
+                    referer: item.referer,
+                    cookie: None, // Never persist session cookies to disk
+                    child: None,
+                    control_signal: None,
+                    started_at: SystemTime::now(),
+                    tried_stream_fallback: false,
+                },
+            );
+        }
         Self {
             inner: Arc::new(Mutex::new(DownloadManagerInner {
-                entries: HashMap::new(),
-                order: Vec::new(),
+                entries,
+                order,
                 queue: VecDeque::new(),
                 active_count: 0,
                 download_dir,
             })),
         }
+    }
+
+    pub fn persist(&self) {
+        let snapshot: Vec<PersistedDownload> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .order
+                .iter()
+                .take(100)
+                .filter_map(|id| {
+                    guard.entries.get(id).map(|e| PersistedDownload {
+                        meta: e.meta.clone(),
+                        referer: e.referer.clone(),
+                    })
+                })
+                .collect()
+        };
+        save_persisted_downloads(&snapshot);
     }
 
     pub fn get_download_dir(&self) -> String {
@@ -106,7 +156,7 @@ impl DownloadManager {
             inner.queue.retain(|qid| qid != id);
             let fp = if let Some(mut entry) = inner.entries.remove(id) {
                 if let Some(child) = entry.child.take() {
-                    let _ = child.kill();
+                    kill_process_tree(child);
                     inner.active_count = inner.active_count.saturating_sub(1);
                 }
                 entry.meta.file_path.clone()
@@ -131,8 +181,40 @@ impl DownloadManager {
         }
 
         let _ = app.emit("downloads-updated", list.clone());
+        self.persist();
         self.pump_queue(app);
         Ok(list)
+    }
+
+    pub fn clear_finished(&self, app: &AppHandle) -> Vec<DownloadProgressEvent> {
+        let list = {
+            let mut guard = self.inner.lock().unwrap();
+            let inner = &mut *guard;
+            let finished_ids: Vec<String> = inner
+                .entries
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(e.meta.status.as_str(), "completed" | "cancelled" | "error")
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            for id in &finished_ids {
+                inner.entries.remove(id);
+                inner.queue.retain(|qid| qid != id);
+                inner.order.retain(|oid| oid != id);
+            }
+
+            inner
+                .order
+                .iter()
+                .filter_map(|oid| inner.entries.get(oid).map(|e| e.meta.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let _ = app.emit("downloads-updated", list.clone());
+        self.persist();
+        list
     }
 
     pub fn list_downloads(&self) -> Vec<DownloadProgressEvent> {
@@ -145,6 +227,13 @@ impl DownloadManager {
     }
 
     pub fn enqueue(&self, app: &AppHandle, req: DownloadJobRequest) -> Result<String, String> {
+        let validated_url = validate_download_url(&req.url)?;
+        let validated_referer = req
+            .referer
+            .as_deref()
+            .and_then(|r| validate_download_url(r).ok());
+        let sanitized_cookie = req.cookie.as_deref().and_then(sanitize_header_value);
+
         let id = format!("dl-{}", Uuid::new_v4().simple());
         let fmt = if req.format.eq_ignore_ascii_case("mp3") {
             "mp3".to_string()
@@ -159,11 +248,11 @@ impl DownloadManager {
         let title = req
             .title
             .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| req.url.clone());
+            .unwrap_or_else(|| validated_url.clone());
 
         let meta = DownloadProgressEvent {
             id: id.clone(),
-            url: req.url,
+            url: validated_url,
             title,
             format: fmt,
             quality,
@@ -181,8 +270,8 @@ impl DownloadManager {
                 id.clone(),
                 DownloadEntry {
                     meta: meta.clone(),
-                    referer: req.referer,
-                    cookie: req.cookie,
+                    referer: validated_referer,
+                    cookie: sanitized_cookie,
                     child: None,
                     control_signal: None,
                     started_at: SystemTime::now(),
@@ -193,6 +282,7 @@ impl DownloadManager {
         }
 
         let _ = app.emit("download-progress", meta);
+        self.persist();
         self.pump_queue(app);
         Ok(id)
     }
@@ -215,7 +305,7 @@ impl DownloadManager {
 
             entry.control_signal = Some("paused".to_string());
             if let Some(child) = entry.child.take() {
-                let _ = child.kill();
+                kill_process_tree(child);
                 inner.active_count = inner.active_count.saturating_sub(1);
             }
             entry.meta.status = "paused".to_string();
@@ -268,7 +358,7 @@ impl DownloadManager {
 
             entry.control_signal = Some("cancelled".to_string());
             if let Some(child) = entry.child.take() {
-                let _ = child.kill();
+                kill_process_tree(child);
                 inner.active_count = inner.active_count.saturating_sub(1);
             }
             entry.meta.status = "cancelled".to_string();
@@ -287,7 +377,7 @@ impl DownloadManager {
         for entry in guard.entries.values_mut() {
             entry.control_signal = Some("cancelled".to_string());
             if let Some(child) = entry.child.take() {
-                let _ = child.kill();
+                kill_process_tree(child);
             }
         }
         guard.active_count = 0;
@@ -334,6 +424,14 @@ impl DownloadManager {
         let (meta, referer, cookie) = job_info;
         let _ = app.emit("download-progress", meta.clone());
 
+        let validated_url = match validate_download_url(&meta.url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.mark_spawn_error(app, id, e);
+                return;
+            }
+        };
+
         let output_dir = PathBuf::from(&meta.output_dir);
         let _ = std::fs::create_dir_all(&output_dir);
         let output_template = output_dir
@@ -341,58 +439,15 @@ impl DownloadManager {
             .to_string_lossy()
             .to_string();
 
-        let mut args: Vec<String> = vec![
-            "--newline".to_string(),
-            "--progress".to_string(),
-            "--no-quiet".to_string(),
-            "--continue".to_string(),
-            "--playlist-items".to_string(),
-            "1".to_string(),
-            "--windows-filenames".to_string(),
-            "--proxy".to_string(),
-            "socks5h://127.0.0.1:10808".to_string(),
-        ];
-
-        if let Some(ff_dir) = resolve_ffmpeg_dir() {
-            args.push("--ffmpeg-location".to_string());
-            args.push(ff_dir);
-        }
-
-        if let Some(ref r) = referer {
-            if !r.trim().is_empty() {
-                args.push("--add-header".to_string());
-                args.push(format!("Referer:{}", r.trim()));
-            }
-        }
-
-        if let Some(ref c) = cookie {
-            if !c.trim().is_empty() {
-                args.push("--add-header".to_string());
-                args.push(format!("Cookie:{}", c.trim()));
-            }
-        }
-
-        if meta.format == "mp3" {
-            args.extend([
-                "-x".to_string(),
-                "--audio-format".to_string(),
-                "mp3".to_string(),
-                "--audio-quality".to_string(),
-                "0".to_string(),
-            ]);
-        } else {
-            let fmt_expr = quality_to_format_expr(&meta.quality);
-            args.extend([
-                "-f".to_string(),
-                fmt_expr.to_string(),
-                "--merge-output-format".to_string(),
-                "mp4".to_string(),
-            ]);
-        }
-
-        args.push("-o".to_string());
-        args.push(output_template);
-        args.push(meta.url.clone());
+        let args = build_yt_dlp_args(
+            &validated_url,
+            &meta.format,
+            &meta.quality,
+            &output_template,
+            resolve_ffmpeg_dir().as_deref(),
+            referer.as_deref(),
+            cookie.as_deref(),
+        );
 
         let sidecar = match app.shell().sidecar("yt-dlp") {
             Ok(cmd) => cmd
@@ -418,7 +473,7 @@ impl DownloadManager {
             if let Some(entry) = guard.entries.get_mut(id) {
                 // If user paused/cancelled while spawning, kill immediately
                 if entry.control_signal.is_some() {
-                    let _ = child.kill();
+                    kill_process_tree(child);
                     guard.active_count = guard.active_count.saturating_sub(1);
                     return;
                 }
@@ -617,6 +672,7 @@ impl DownloadManager {
 
                         if let Some(m) = emit_meta {
                             let _ = app_clone.emit("download-progress", m);
+                            dm.persist();
                         }
                         if fallback_triggered || true {
                             dm.pump_queue(&app_clone);
@@ -675,6 +731,115 @@ fn find_recent_output_file(output_dir: &str, started_at: SystemTime) -> Option<S
     best.map(|(_, p)| p)
 }
 
+/// Terminates a sidecar process AND all of its child processes (e.g., PyInstaller yt-dlp worker + ffmpeg)
+/// so pausing, cancelling, or exiting never leaves orphan processes in Windows Task Manager.
+fn kill_process_tree(child: CommandChild) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.pid();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    let _ = child.kill();
+}
+
+fn validate_download_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Download URL cannot be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Invalid download URL: leading '-' is not allowed".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid download URL: control characters are not allowed".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid download URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("Only http:// and https:// URLs are allowed for download".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+fn sanitize_header_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn build_yt_dlp_args(
+    validated_url: &str,
+    format: &str,
+    quality: &str,
+    output_template: &str,
+    ffmpeg_dir: Option<&str>,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--newline".to_string(),
+        "--progress".to_string(),
+        "--no-quiet".to_string(),
+        "--continue".to_string(),
+        "--playlist-items".to_string(),
+        "1".to_string(),
+        "--windows-filenames".to_string(),
+        "--proxy".to_string(),
+        "socks5h://127.0.0.1:10808".to_string(),
+    ];
+
+    if let Some(ff_dir) = ffmpeg_dir {
+        args.push("--ffmpeg-location".to_string());
+        args.push(ff_dir.to_string());
+    }
+
+    if let Some(r) = referer.and_then(|v| validate_download_url(v).ok()) {
+        args.push("--add-header".to_string());
+        args.push(format!("Referer:{}", r));
+    }
+
+    if let Some(c) = cookie.and_then(sanitize_header_value) {
+        args.push("--add-header".to_string());
+        args.push(format!("Cookie:{}", c));
+    }
+
+    if format == "mp3" {
+        args.extend([
+            "-x".to_string(),
+            "--audio-format".to_string(),
+            "mp3".to_string(),
+            "--audio-quality".to_string(),
+            "0".to_string(),
+        ]);
+    } else {
+        let fmt_expr = quality_to_format_expr(quality);
+        args.extend([
+            "-f".to_string(),
+            fmt_expr.to_string(),
+            "--merge-output-format".to_string(),
+            "mp4".to_string(),
+        ]);
+    }
+
+    args.push("-o".to_string());
+    args.push(output_template.to_string());
+    // End of options delimiter prevents any URL from ever being parsed as a yt-dlp flag
+    args.push("--".to_string());
+    args.push(validated_url.to_string());
+    args
+}
+
 fn quality_to_format_expr(quality: &str) -> &'static str {
     match quality {
         "1080p" => "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]",
@@ -692,6 +857,32 @@ fn default_download_dir() -> PathBuf {
     let dir = base.join("Downloads").join("SernaBrowser");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+fn downloads_state_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("com.serna.browser");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("downloads.json")
+}
+
+fn load_persisted_downloads() -> Vec<PersistedDownload> {
+    std::fs::read_to_string(downloads_state_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_downloads(items: &[PersistedDownload]) {
+    let path = downloads_state_path();
+    if let Ok(json) = serde_json::to_string_pretty(items) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 fn settings_file_path() -> PathBuf {
@@ -779,6 +970,38 @@ pub async fn enqueue_downloads(
         ids.push(dm.enqueue(&app, job)?);
     }
     Ok(ids)
+}
+
+#[tauri::command]
+pub async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
+    let cmd = app
+        .shell()
+        .sidecar("yt-dlp")
+        .map_err(|e| format!("Failed to locate yt-dlp sidecar: {}", e))?
+        .args(["-U", "--proxy", "socks5h://127.0.0.1:10808"]);
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run yt-dlp -U: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        Ok(if stdout.is_empty() {
+            "yt-dlp is up to date".to_string()
+        } else {
+            stdout
+        })
+    } else {
+        Err(if stderr.is_empty() { stdout } else { stderr })
+    }
+}
+
+#[tauri::command]
+pub async fn clear_finished_downloads(
+    app: AppHandle,
+    dm: State<'_, DownloadManager>,
+) -> Result<Vec<DownloadProgressEvent>, String> {
+    Ok(dm.clear_finished(&app))
 }
 
 #[tauri::command]
@@ -885,4 +1108,38 @@ pub async fn delete_downloaded_file(
     id: String,
 ) -> Result<Vec<DownloadProgressEvent>, String> {
     dm.delete_download(&app, &id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_download_url_blocks_flags_and_non_http() {
+        assert!(validate_download_url("--exec calc.exe").is_err());
+        assert!(validate_download_url("-o evil.mp4").is_err());
+        assert!(validate_download_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_download_url("javascript:alert(1)").is_err());
+        assert!(validate_download_url("https://example.com/v.mp4\r\nX-Evil: 1").is_err());
+        assert!(validate_download_url("https://example.com/watch?v=123").is_ok());
+        assert!(validate_download_url("http://example.org/stream.m3u8").is_ok());
+    }
+
+    #[test]
+    fn test_build_yt_dlp_args_adds_double_dash_before_url() {
+        let args = build_yt_dlp_args(
+            "https://example.com/video.m3u8",
+            "mp4",
+            "best",
+            "C:\\out\\%(title)s.%(ext)s",
+            None,
+            Some("https://example.com/page"),
+            Some("sid=123\r\nEvil: injected"),
+        );
+        let len = args.len();
+        assert!(len >= 2);
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], "https://example.com/video.m3u8");
+        assert!(!args.iter().any(|a| a.contains('\r') || a.contains('\n')));
+    }
 }
