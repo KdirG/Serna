@@ -31,9 +31,10 @@ It eliminates external VPN friction, restart-heavy proxy tweaks, and third-party
 ## Key Features
 
 ### 1. Zero-Restart Adaptive DPI Shield & Multi-DoH
-- **Always-on local SOCKS5 proxy (`127.0.0.1:10808`)**: Child WebViews initialize once with `--proxy-server="socks5://127.0.0.1:10808"` and host-resolver exclusion rules (`MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`), allowing instant atomic toggles via the control API (`127.0.0.1:10809`) without restarting the browser or losing open tabs.
+- **Always-on local SOCKS5 proxy (`127.0.0.1:10808`)**: Child WebViews initialize once with `--proxy-server="socks5://127.0.0.1:10808"` and host-resolver exclusion rules (`MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`), allowing instant atomic toggles via the token-authenticated control API (`127.0.0.1:10809`) without restarting the browser or losing open tabs.
+- **Default state (DPI Shield OFF)**: On startup, **DPI Shield is OFF by default** so outbound connections act as a zero-overhead pass-through using the **OS/system DNS**. Turning **DPI Shield ON** immediately switches DNS resolution to **Fail-Closed Multi-DoH** and enables adaptive TLS fragmentation.
 - **Adaptive TLS `ClientHello` Fragmentation (`sidecar-go/internal/dpi`)**: Automatically escalates across three user-space TCP fragmentation profiles (`aggressive-chunk`, `sni-split`, `small-sni-chunks`) on immediate RST/EOF/timeout and caches the working profile per host (30-minute TTL).
-- **Fail-Closed Multi-DoH Resolver (`sidecar-go/internal/doh`)**: Resolves DNS via RFC 8484 IP-SAN bootstrap endpoints with zero system DNS leakage — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)**, and **AdGuard (`94.140.14.14`)** — featuring latency/health tracking, cooldowns, and automatic failover.
+- **Fail-Closed Multi-DoH Resolver (`sidecar-go/internal/doh`)**: When DPI Shield is ON, resolves DNS exclusively via RFC 8484 IP-SAN bootstrap endpoints with zero fallback to system DNS — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)**, **AdGuard (`94.140.14.14`)**, and **DNS.SB (`185.222.222.222`)** — featuring latency/health tracking, cooldowns, and automatic failover.
 
 ### 2. Toggleable Network-Level AdBlocker
 - **O(1) Domain Sinkhole (`sidecar-go/internal/adblock`)**: Rejects ad and tracker domains (and subdomains) inside the local SOCKS5 daemon before packets leave the machine, combining a built-in rule set with asynchronous external blocklist updates (StevenBlack / OISD).
@@ -84,9 +85,9 @@ flowchart LR
 | Port | Protocol | Component | Purpose |
 | :--- | :--- | :--- | :--- |
 | `127.0.0.1:10808` | SOCKS5 | `serna-daemon` | Main browser & `yt-dlp` proxy (Adaptive DPI + Multi-DoH + AdBlock sinkhole) |
-| `127.0.0.1:10809` | HTTP | `serna-daemon` | Control API (`GET /status`, `POST /toggle-dpi`, `POST /toggle-adblock`) |
-| `127.0.0.1:10810` | HTTP/SSE | `serna-daemon` | Embedded MCP server (`/sse` and `/message`) |
-| `127.0.0.1:10811` | HTTP | Rust (`bridge.rs`) | Session-token-authenticated bridge for MCP & WebView IPC |
+| `127.0.0.1:10809` | HTTP | `serna-daemon` | Token-authenticated Control API (`X-Serna-Token`, strict `Origin`/`Host` checks, no CORS `*`) |
+| `127.0.0.1:10810` | HTTP/SSE | `serna-daemon` | Bearer-token-authenticated MCP server (`/sse` and `/message`, rejects browser `Origin` headers) |
+| `127.0.0.1:10811` | HTTP | Rust (`bridge.rs`) | Private daemon-to-Rust RPC (`X-Serna-Token`, no browser access; tabs use native WebView2 `postMessage`) |
 
 ---
 

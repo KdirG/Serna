@@ -31,9 +31,10 @@ Harici VPN zahmetini, yeniden başlatma gerektiren proxy ayarlarını ve üçün
 ## Temel Özellikler
 
 ### 1. Yeniden Başlatmasız Uyarlanabilir DPI Kalkanı ve Çoklu DoH
-- **Sürekli çalışan yerel SOCKS5 proxy (`127.0.0.1:10808`)**: Tüm sekme WebView'ları açılışta tek sefer `--proxy-server="socks5://127.0.0.1:10808"` ve DNS sızıntısını önleyen `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` kuralıyla başlatılır. DPI ve AdBlock durumları kontrol API'si (`127.0.0.1:10809`) üzerinden tarayıcıyı yeniden başlatmadan ve sekmeleri kaybetmeden anlık değiştirilir.
+- **Sürekli çalışan yerel SOCKS5 proxy (`127.0.0.1:10808`)**: Tüm sekme WebView'ları açılışta tek sefer `--proxy-server="socks5://127.0.0.1:10808"` ve DNS sızıntısını önleyen `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` kuralıyla başlatılır. DPI ve AdBlock durumları token korumalı kontrol API'si (`127.0.0.1:10809`) üzerinden tarayıcıyı yeniden başlatmadan ve sekmeleri kaybetmeden anlık değiştirilir.
+- **Varsayılan durum (DPI Kalkanı KAPALI)**: Açılışta **DPI Kalkanı varsayılan olarak kapalıdır**; bu durumda proxy sıfır gecikmeli pass-through modunda çalışır ve **DNS sorguları işletim sisteminin (sistem) DNS'i üzerinden** gider. **DPI Kalkanı AÇILDIĞINDA** DNS çözümü anında **Fail-Closed Çoklu DoH** moduna geçer ve uyarlanabilir TLS parçalama devreye girer.
 - **Uyarlanabilir TLS `ClientHello` Parçalama (`sidecar-go/internal/dpi`)**: Bağlantı RST/EOF/zaman aşımına uğradığında üç kullanıcı-alanı TCP parçalama stratejisi arasında (`aggressive-chunk`, `sni-split`, `small-sni-chunks`) otomatik geçiş yapar ve her alan adı için çalışan stratejiyi 30 dakika boyunca önbelleğe alır.
-- **Fail-Closed Çoklu DoH Çözümleyici (`sidecar-go/internal/doh`)**: Sistem DNS'ine hiç başvurmadan RFC 8484 IP-SAN uç noktalarıyla şifreli DNS çözümü yapar — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)** ve **AdGuard (`94.140.14.14`)** — gecikme/sağlık takibi ve otomatik yedekleme (failover) destekler.
+- **Fail-Closed Çoklu DoH Çözümleyici (`sidecar-go/internal/doh`)**: DPI Kalkanı açıkken sistem DNS'ine hiç düşmeden yalnızca RFC 8484 IP-SAN uç noktalarıyla şifreli DNS çözümü yapar — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)**, **AdGuard (`94.140.14.14`)** ve **DNS.SB (`185.222.222.222`)** — gecikme/sağlık takibi ve otomatik yedekleme (failover) destekler.
 
 ### 2. Anlık Açılıp Kapanabilen Ağ Seviyesi Reklam Engelleyici
 - **O(1) Alan Adı Engelleme (`sidecar-go/internal/adblock`)**: Reklam ve izleyici alan adlarını (ve alt alan adlarını) paket makineden çıkmadan SOCKS5 katmanında reddeder. Yerleşik listeye ek olarak StevenBlack / OISD listelerini arka planda asenkron günceller.
@@ -84,9 +85,9 @@ flowchart LR
 | Port | Protokol | Bileşen | Görev |
 | :--- | :--- | :--- | :--- |
 | `127.0.0.1:10808` | SOCKS5 | `serna-daemon` | Ana tarayıcı ve `yt-dlp` proxy'si (Uyarlanabilir DPI + Çoklu DoH + AdBlock) |
-| `127.0.0.1:10809` | HTTP | `serna-daemon` | Kontrol API'si (`GET /status`, `POST /toggle-dpi`, `POST /toggle-adblock`) |
-| `127.0.0.1:10810` | HTTP/SSE | `serna-daemon` | Gömülü MCP sunucusu (`/sse` ve `/message`) |
-| `127.0.0.1:10811` | HTTP | Rust (`bridge.rs`) | MCP ve WebView IPC için oturum anahtarlı yerel köprü |
+| `127.0.0.1:10809` | HTTP | `serna-daemon` | Token korumalı Kontrol API'si (`X-Serna-Token`, sıkı `Origin`/`Host` kontrolü, CORS `*` yok) |
+| `127.0.0.1:10810` | HTTP/SSE | `serna-daemon` | Bearer token korumalı MCP sunucusu (`/sse` ve `/message`, tarayıcı `Origin` isteklerini reddeder) |
+| `127.0.0.1:10811` | HTTP | Rust (`bridge.rs`) | Yalnızca daemon-Rust RPC (`X-Serna-Token`; sekmeler yerel WebView2 `postMessage` kullanır) |
 
 ---
 
