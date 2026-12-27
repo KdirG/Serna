@@ -1,34 +1,30 @@
 /// Generates the JavaScript initialization script injected into every child tab WebView.
+/// Contains ZERO secret tokens. Uses WebView2's native host messaging channel
+/// (`window.chrome.webview.postMessage`) so nothing appears in `performance.getEntriesByType('resource')`.
 /// Implements:
 /// 1) Stream sniffer hooking `window.fetch`, `XMLHttpRequest.prototype.open`, DOM `<video>`, and `PerformanceObserver`
 /// 2) Keyboard shortcut forwarding (Ctrl+T, Ctrl+W, Ctrl+Tab, F5)
-/// 3) Top-frame SPA URL tracker & MCP page text snapshot reporter
+/// 3) Top-frame SPA URL tracker & event-driven page text snapshot reporter
 /// 4) Dynamic Userscripts loaded from `~/.serna/scripts/*.js` (matched via `@match` headers)
-pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
+pub fn build_init_script() -> String {
     let template = r#"(function() {
   if (window.__SERNA_INJECTED__) return;
   window.__SERNA_INJECTED__ = true;
 
-  const TAB_ID = "__SERNA_TAB_ID__";
-  const BRIDGE_TOKEN = "__SERNA_BRIDGE_TOKEN__";
-  const BRIDGE_URL = "http://127.0.0.1:10811";
   const MEDIA_RE = /(\.(m3u8|mpd|mp4|webm)(\?.*|#.*|$)|[?&](mime|format|type)=[^&]*(m3u8|mp4|mpegurl)|\/(master|index|playlist)\.m3u8)/i;
   const IGNORE_RE = /\.(jpg|jpeg|png|webp|gif|svg|css|js|woff2?|ico|ts|m4s|vtt)(\?.*|#.*|$)/i;
   const seenStreams = new Set();
 
-  const rawFetch = window.fetch ? window.fetch.bind(window) : null;
+  // Capture native postMessage and JSON.stringify at document-start before any page script runs.
+  const nativePost = (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function")
+    ? window.chrome.webview.postMessage.bind(window.chrome.webview)
+    : null;
+  const nativeStringify = JSON.stringify;
 
-  function postBridge(path, payload) {
+  function postHost(kind, data) {
     try {
-      if (rawFetch) {
-        const sep = path.indexOf("?") === -1 ? "?" : "&";
-        rawFetch(BRIDGE_URL + path + sep + "token=" + encodeURIComponent(BRIDGE_TOKEN), {
-          method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify(payload),
-          keepalive: true,
-          mode: "cors"
-        }).catch(function() {});
+      if (nativePost) {
+        nativePost(nativeStringify({ __serna_msg: true, kind: kind, data: data }));
       }
     } catch (_) {}
   }
@@ -48,8 +44,7 @@ pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
     const match = absUrl.match(/(m3u8|mpd|mp4|webm)/i);
     const kind = match ? match[1].toLowerCase() : "stream";
 
-    postBridge("/ipc/stream", {
-      tab_id: TAB_ID,
+    postHost("stream", {
       url: absUrl,
       kind: kind,
       referer: window.location.href,
@@ -131,25 +126,29 @@ pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
   });
   setInterval(scanDomVideos, 2000);
 
-  // 2. Keyboard shortcuts forwarding (Ctrl+T, Ctrl+W, Ctrl+Tab, F5)
+  // 2. Keyboard shortcuts forwarding (Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+H, F5)
   window.addEventListener("keydown", function(e) {
     const key = (e.key || "").toLowerCase();
     if (e.ctrlKey && !e.altKey && !e.shiftKey && key === "t") {
       e.preventDefault();
       e.stopPropagation();
-      postBridge("/ipc/shortcut", { action: "new-tab", tab_id: TAB_ID });
+      postHost("shortcut", { action: "new-tab" });
     } else if (e.ctrlKey && !e.altKey && !e.shiftKey && key === "w") {
       e.preventDefault();
       e.stopPropagation();
-      postBridge("/ipc/shortcut", { action: "close-tab", tab_id: TAB_ID });
-    } else if (e.ctrlKey && key === "tab") {
+      postHost("shortcut", { action: "close-tab" });
+    } else if (e.ctrlKey && !e.altKey && key === "tab") {
       e.preventDefault();
       e.stopPropagation();
-      postBridge("/ipc/shortcut", { action: "next-tab", tab_id: TAB_ID });
+      postHost("shortcut", { action: e.shiftKey ? "prev-tab" : "next-tab" });
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && key === "h") {
+      e.preventDefault();
+      e.stopPropagation();
+      postHost("shortcut", { action: "toggle-history" });
     } else if (e.key === "F5") {
       e.preventDefault();
       e.stopPropagation();
-      postBridge("/ipc/shortcut", { action: "reload", tab_id: TAB_ID });
+      postHost("shortcut", { action: "reload" });
     }
   }, true);
 
@@ -161,8 +160,7 @@ pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
         const cur = window.location.href;
         if (!cur || (!force && cur === lastReportedUrl)) return;
         lastReportedUrl = cur;
-        postBridge("/ipc/url", {
-          tab_id: TAB_ID,
+        postHost("url", {
           url: cur,
           title: document.title || ""
         });
@@ -210,8 +208,7 @@ pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
         if (snapKey === lastSnapKey) return;
         lastSnapKey = snapKey;
 
-        postBridge("/ipc/content", {
-          tab_id: TAB_ID,
+        postHost("content", {
           title: document.title || "",
           url: curUrl,
           text: rawText,
@@ -236,12 +233,59 @@ pub fn build_init_script(tab_id: &str, bridge_token: &str) -> String {
         return res;
       };
     }
+
+    // 6. Media playback & dirty form activity reporter (prevents tab hibernation data/audio loss)
+    let lastPlaying = false;
+    let lastDirty = false;
+    let dirtyForm = false;
+
+    function checkPlayingMedia() {
+      try {
+        const media = document.querySelectorAll("audio, video");
+        for (let i = 0; i < media.length; i++) {
+          const m = media[i];
+          if (!m.paused && !m.ended && m.readyState > 2) return true;
+        }
+      } catch (_) {}
+      return false;
+    }
+
+    function reportActivity(force) {
+      const playing = checkPlayingMedia();
+      if (!force && playing === lastPlaying && dirtyForm === lastDirty) return;
+      lastPlaying = playing;
+      lastDirty = dirtyForm;
+      postHost("activity", {
+        playing_media: playing,
+        dirty_form: dirtyForm
+      });
+    }
+
+    document.addEventListener("play", function() { reportActivity(false); }, true);
+    document.addEventListener("pause", function() { reportActivity(false); }, true);
+    document.addEventListener("ended", function() { reportActivity(false); }, true);
+    document.addEventListener("input", function(e) {
+      try {
+        const t = e.target;
+        if (!t) return;
+        const tag = (t.tagName || "").toUpperCase();
+        const isEditable = tag === "TEXTAREA" || tag === "INPUT" || !!t.isContentEditable;
+        if (!isEditable) return;
+        const val = typeof t.value === "string" ? t.value : (t.textContent || "");
+        if (val.trim().length > 0) {
+          dirtyForm = true;
+          reportActivity(false);
+        }
+      } catch (_) {}
+    }, true);
+    document.addEventListener("submit", function() {
+      dirtyForm = false;
+      reportActivity(false);
+    }, true);
   }
 })();"#;
 
-    let mut core = template
-        .replace("__SERNA_TAB_ID__", tab_id)
-        .replace("__SERNA_BRIDGE_TOKEN__", bridge_token);
+    let mut core = template.to_string();
     let user_bundle = crate::userscripts::build_userscripts_bundle();
     if !user_bundle.is_empty() {
         core.push('\n');

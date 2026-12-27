@@ -10,14 +10,21 @@ use tauri::webview::NewWindowResponse;
 use url::Url;
 use uuid::Uuid;
 
+use crate::history::HistoryVault;
 use crate::scripts::build_init_script;
 
 pub const TOP_CHROME_HEIGHT: f64 = 80.0;
 pub const RIGHT_SIDEBAR_WIDTH: f64 = 360.0;
 pub const IDLE_DISCARD_SECS: u64 = 300; // 5 minutes
+pub const NEWTAB_URL: &str = "serna://newtab";
+
+pub fn is_newtab_url(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("about:blank") || t.eq_ignore_ascii_case(NEWTAB_URL)
+}
 
 const PROXY_BROWSER_ARGS: &str =
-    r#"--proxy-server="socks5://127.0.0.1:10808" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1""#;
+    r#"--proxy-server="socks5://127.0.0.1:10808" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" --force-webrtc-ip-handling-policy=disable_non_proxied_udp"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TabInfo {
@@ -47,9 +54,57 @@ pub struct PageContentSnapshot {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTab {
+    url: String,
+    title: String,
+    active: bool,
+}
+
+fn session_file_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("com.serna.browser").join("session.json")
+}
+
+/// Returns true when a popup should be allowed natively by WebView2 so `window.opener`
+/// stays intact (e.g. "Sign in with Google", OAuth, 3D-Secure payment, or `about:blank` popup).
+fn should_allow_native_popup(url_str: &str, has_popup_size: bool) -> bool {
+    let lower = url_str.trim().to_ascii_lowercase();
+    if lower == "about:blank" || has_popup_size {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(&lower) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    let oauth_hosts = [
+        "accounts.google.com",
+        "appleid.apple.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "auth0.com",
+        "okta.com",
+        "paypal.com",
+        "checkout.stripe.com",
+        "js.stripe.com",
+    ];
+    if oauth_hosts.iter().any(|h| host == *h || host.ends_with(&format!(".{}", h))) {
+        return true;
+    }
+    path.contains("/oauth")
+        || path.contains("/authorize")
+        || path.contains("/3ds")
+        || path.contains("/acs")
+}
+
 struct TabEntry {
     info: TabInfo,
     last_active: Instant,
+    playing_media: bool,
+    dirty_form: bool,
 }
 
 struct TabManagerInner {
@@ -63,17 +118,17 @@ struct TabManagerInner {
 #[derive(Clone)]
 pub struct TabManager {
     inner: Arc<Mutex<TabManagerInner>>,
-    bridge_token: Arc<String>,
+    history_vault: HistoryVault,
 }
 
 impl Default for TabManager {
     fn default() -> Self {
-        Self::new(Uuid::new_v4().simple().to_string())
+        Self::new(HistoryVault::new())
     }
 }
 
 impl TabManager {
-    pub fn new(bridge_token: String) -> Self {
+    pub fn new(history_vault: HistoryVault) -> Self {
         Self {
             inner: Arc::new(Mutex::new(TabManagerInner {
                 tabs: Vec::new(),
@@ -82,7 +137,7 @@ impl TabManager {
                 streams: Vec::new(),
                 snapshots: HashMap::new(),
             })),
-            bridge_token: Arc::new(bridge_token),
+            history_vault,
         }
     }
 
@@ -131,17 +186,57 @@ impl TabManager {
     }
 
     pub fn record_snapshot(&self, snapshot: PageContentSnapshot) {
+        if self.history_vault.is_sensitive_url(&snapshot.url) {
+            self.clear_snapshot(&snapshot.tab_id);
+            return;
+        }
         let mut guard = self.inner.lock().unwrap();
         guard.snapshots.insert(snapshot.tab_id.clone(), snapshot);
+    }
+
+    pub fn clear_snapshot(&self, tab_id: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.snapshots.remove(tab_id);
     }
 
     pub fn get_active_content(&self) -> serde_json::Value {
         let guard = self.inner.lock().unwrap();
         if let Some(active_id) = &guard.active_tab_id {
-            if let Some(snap) = guard.snapshots.get(active_id) {
+            let active_tab = guard.tabs.iter().find(|t| &t.info.id == active_id);
+            let active_url = active_tab.map(|t| t.info.url.as_str()).unwrap_or("");
+            let snap = guard.snapshots.get(active_id);
+
+            let check_url = if !active_url.is_empty() {
+                active_url
+            } else {
+                snap.map(|s| s.url.as_str()).unwrap_or("")
+            };
+
+            if !check_url.is_empty() && self.history_vault.is_sensitive_url(check_url) {
+                return serde_json::json!({
+                    "tab_id": active_id,
+                    "title": active_tab.map(|t| t.info.title.as_str()).unwrap_or(""),
+                    "url": check_url,
+                    "text": "",
+                    "redacted": true,
+                    "reason": "sensitive or excluded site content is hidden from MCP"
+                });
+            }
+
+            if let Some(snap) = snap {
+                if self.history_vault.is_sensitive_url(&snap.url) {
+                    return serde_json::json!({
+                        "tab_id": snap.tab_id,
+                        "title": snap.title,
+                        "url": snap.url,
+                        "text": "",
+                        "redacted": true,
+                        "reason": "sensitive or excluded site content is hidden from MCP"
+                    });
+                }
                 return serde_json::json!(snap);
             }
-            if let Some(tab) = guard.tabs.iter().find(|t| &t.info.id == active_id) {
+            if let Some(tab) = active_tab {
                 return serde_json::json!({
                     "tab_id": tab.info.id,
                     "title": tab.info.title,
@@ -161,6 +256,18 @@ impl TabManager {
         self.inner.lock().unwrap().sidebar_open
     }
 
+    pub fn first_party_favicon(raw_url: &str) -> Option<String> {
+        let parsed = Url::parse(raw_url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        let host = parsed.host_str()?;
+        match parsed.port() {
+            Some(port) => Some(format!("{}://{}:{}/favicon.ico", parsed.scheme(), host, port)),
+            None => Some(format!("{}://{}/favicon.ico", parsed.scheme(), host)),
+        }
+    }
+
     pub fn normalize_url(raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
@@ -172,11 +279,17 @@ impl TabManager {
         if !trimmed.contains(' ') && trimmed.contains('.') {
             return format!("https://{}", trimmed);
         }
-        let encoded = trimmed.replace(' ', "+");
-        format!(
-            "https://duckduckgo.com/?q={}&kak=-1&kax=-1&kaq=-1&kap=-1&kao=-1&kau=-1",
-            encoded
-        )
+        let mut search_url = Url::parse("https://duckduckgo.com/").expect("valid base url");
+        search_url
+            .query_pairs_mut()
+            .append_pair("q", trimmed)
+            .append_pair("kak", "-1")
+            .append_pair("kax", "-1")
+            .append_pair("kaq", "-1")
+            .append_pair("kap", "-1")
+            .append_pair("kao", "-1")
+            .append_pair("kau", "-1");
+        search_url.to_string()
     }
 
     fn get_main_window(app: &AppHandle) -> Option<tauri::Window> {
@@ -218,7 +331,7 @@ impl TabManager {
         let sidebar_open = self.is_sidebar_open();
         let (pos, size) = Self::compute_bounds(app, sidebar_open);
 
-        let init_js = build_init_script(tab_id, &self.bridge_token);
+        let init_js = build_init_script();
         let tab_label = tab_id.to_string();
 
         // Clones for on_new_window
@@ -241,12 +354,15 @@ impl TabManager {
             .data_directory(tabs_data_dir)
             .additional_browser_args(PROXY_BROWSER_ARGS)
             .initialization_script(&init_js)
-            .on_new_window(move |new_url, _features| {
+            .on_new_window(move |new_url, features| {
                 let target = new_url.to_string();
                 let lower = target.to_lowercase();
-                // Block blank / javascript ad pop-unders cleanly
-                if lower == "about:blank" || lower.starts_with("javascript:") || lower.is_empty() {
+                if lower.starts_with("javascript:") || lower.is_empty() {
                     return NewWindowResponse::Deny;
+                }
+                // Preserve native WebView2 popup (and `window.opener`) for OAuth, payments, `about:blank`, and sized JS popups
+                if should_allow_native_popup(&target, features.size().is_some()) {
+                    return NewWindowResponse::Allow;
                 }
                 let tm = tm_popup.clone();
                 let handle = app_popup.clone();
@@ -261,32 +377,89 @@ impl TabManager {
                 }
             });
 
-        window
+        let webview = window
             .add_child(builder, pos, size)
             .map_err(|e| format!("Failed to add child webview: {}", e))?;
+
+        self.attach_native_message_receiver(app, &webview, &tab_label);
 
         Ok(())
     }
 
-    pub fn create_tab(&self, app: &AppHandle, raw_url: Option<String>) -> Result<TabInfo, String> {
-        let url_str = Self::normalize_url(&raw_url.unwrap_or_default());
-        let tab_id = format!("tab-{}", Uuid::new_v4().simple());
-        let favicon = Url::parse(&url_str)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| format!("https://www.google.com/s2/favicons?domain={}&sz=32", h)));
+    #[cfg(target_os = "windows")]
+    fn attach_native_message_receiver(
+        &self,
+        app: &AppHandle,
+        webview: &tauri::Webview,
+        bound_tab_id: &str,
+    ) {
+        use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+        use windows_core::PWSTR;
 
-        // Hide currently active tab webview before creating the new one
+        let app_msg = app.clone();
+        let tm_msg = self.clone();
+        let hv_msg = self.history_vault.clone();
+        let tab_id_owned = bound_tab_id.to_string();
+
+        let _ = webview.with_webview(move |platform_wv| unsafe {
+            let controller = platform_wv.controller();
+            if let Ok(core_wv) = controller.CoreWebView2() {
+                let mut reg_token = 0i64;
+                let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+                    if let Some(args) = args {
+                        let mut raw = PWSTR::null();
+                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                            let msg = take_pwstr(raw);
+                            handle_untrusted_webview_message(
+                                &app_msg,
+                                &tm_msg,
+                                &hv_msg,
+                                &tab_id_owned,
+                                &msg,
+                            );
+                        }
+                    }
+                    Ok(())
+                }));
+                let _ = core_wv.add_WebMessageReceived(&handler, &mut reg_token);
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn attach_native_message_receiver(
+        &self,
+        _app: &AppHandle,
+        _webview: &tauri::Webview,
+        _bound_tab_id: &str,
+    ) {
+    }
+
+    pub fn create_tab(&self, app: &AppHandle, raw_url: Option<String>) -> Result<TabInfo, String> {
+        let raw_str = raw_url.unwrap_or_default();
+        let is_blank_newtab = is_newtab_url(&raw_str);
+        let tab_id = format!("tab-{}", Uuid::new_v4().simple());
+
+        // Hide currently active tab webview before creating/activating the new one
         if let Some(prev_id) = self.active_tab_id() {
             if let Some(prev_wv) = app.get_webview(&prev_id) {
                 let _ = prev_wv.hide();
             }
         }
 
-        self.spawn_child_webview(app, &tab_id, &url_str)?;
+        let (url_str, title, favicon) = if is_blank_newtab {
+            // Do NOT spawn a WebView2 HWND so the Svelte start/new-tab screen is shown cleanly
+            (NEWTAB_URL.to_string(), "New Tab".to_string(), None)
+        } else {
+            let normalized = Self::normalize_url(&raw_str);
+            let fav = Self::first_party_favicon(&normalized);
+            self.spawn_child_webview(app, &tab_id, &normalized)?;
+            (normalized.clone(), normalized, fav)
+        };
 
         let info = TabInfo {
             id: tab_id.clone(),
-            title: url_str.clone(),
+            title,
             url: url_str,
             favicon,
             active: true,
@@ -301,6 +474,8 @@ impl TabManager {
             guard.tabs.push(TabEntry {
                 info: info.clone(),
                 last_active: Instant::now(),
+                playing_media: false,
+                dirty_form: false,
             });
             guard.active_tab_id = Some(tab_id);
         }
@@ -329,8 +504,10 @@ impl TabManager {
             }
         }
 
-        // Recreate webview seamlessly if tab was discarded/sleeping
-        if was_sleeping || app.get_webview(tab_id).is_none() {
+        let target_is_newtab = is_newtab_url(&target_url);
+
+        // Recreate webview seamlessly if tab was discarded/sleeping (skip for serna://newtab)
+        if !target_is_newtab && (was_sleeping || app.get_webview(tab_id).is_none()) {
             self.spawn_child_webview(app, tab_id, &target_url)?;
         }
 
@@ -348,10 +525,12 @@ impl TabManager {
             guard.active_tab_id = Some(tab_id.to_string());
         }
 
-        self.resize_active_webview(app, self.is_sidebar_open())?;
-        if let Some(wv) = app.get_webview(tab_id) {
-            let _ = wv.show();
-            let _ = wv.set_focus();
+        if !target_is_newtab {
+            self.resize_active_webview(app, self.is_sidebar_open())?;
+            if let Some(wv) = app.get_webview(tab_id) {
+                let _ = wv.show();
+                let _ = wv.set_focus();
+            }
         }
 
         self.emit_tabs_updated(app);
@@ -423,11 +602,40 @@ impl TabManager {
         self.switch_tab(app, &next_id)
     }
 
+    pub fn prev_tab(&self, app: &AppHandle) -> Result<(), String> {
+        let prev_id = {
+            let guard = self.inner.lock().unwrap();
+            if guard.tabs.len() <= 1 {
+                return Ok(());
+            }
+            let cur_idx = guard
+                .tabs
+                .iter()
+                .position(|t| Some(&t.info.id) == guard.active_tab_id.as_ref())
+                .unwrap_or(0);
+            let len = guard.tabs.len();
+            let prev_idx = (cur_idx + len - 1) % len;
+            guard.tabs[prev_idx].info.id.clone()
+        };
+        self.switch_tab(app, &prev_id)
+    }
+
     pub fn navigate_tab(&self, app: &AppHandle, tab_id: Option<String>, raw_url: &str) -> Result<(), String> {
         let Some(target_id) = tab_id.or_else(|| self.active_tab_id()) else {
             self.create_tab(app, Some(raw_url.to_string()))?;
             return Ok(());
         };
+
+        if is_newtab_url(raw_url) {
+            if let Some(wv) = app.get_webview(&target_id) {
+                let _ = wv.hide();
+                let _ = wv.close();
+            }
+            self.clear_snapshot(&target_id);
+            self.update_tab_url(app, &target_id, NEWTAB_URL.to_string(), None);
+            self.update_tab_title(app, &target_id, "New Tab".to_string());
+            return Ok(());
+        }
 
         let url_str = Self::normalize_url(raw_url);
         let parsed = Url::parse(&url_str).map_err(|e| e.to_string())?;
@@ -438,10 +646,7 @@ impl TabManager {
             self.spawn_child_webview(app, &target_id, &url_str)?;
         }
 
-        let favicon = Url::parse(&url_str)
-            .ok()
-            .and_then(|u| u.host_str().map(|h| format!("https://www.google.com/s2/favicons?domain={}&sz=32", h)));
-
+        let favicon = Self::first_party_favicon(&url_str);
         self.update_tab_url(app, &target_id, url_str, favicon);
         Ok(())
     }
@@ -489,9 +694,16 @@ impl TabManager {
     }
 
     pub fn update_tab_url(&self, app: &AppHandle, tab_id: &str, url: String, favicon: Option<String>) {
+        if self.history_vault.is_sensitive_url(&url) {
+            self.clear_snapshot(tab_id);
+        }
         let changed = {
             let mut guard = self.inner.lock().unwrap();
             if let Some(entry) = guard.tabs.iter_mut().find(|t| t.info.id == tab_id) {
+                if entry.info.url != url {
+                    entry.playing_media = false;
+                    entry.dirty_form = false;
+                }
                 entry.info.url = url;
                 if favicon.is_some() {
                     entry.info.favicon = favicon;
@@ -521,9 +733,113 @@ impl TabManager {
         }
     }
 
+    pub fn update_tab_activity(&self, tab_id: &str, playing_media: bool, dirty_form: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(entry) = guard.tabs.iter_mut().find(|t| t.info.id == tab_id) {
+            entry.playing_media = playing_media;
+            entry.dirty_form = dirty_form;
+            if playing_media || dirty_form {
+                entry.last_active = Instant::now();
+            }
+        }
+    }
+
+    pub fn save_session(&self) {
+        let tabs: Vec<PersistedTab> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .tabs
+                .iter()
+                .filter(|t| is_valid_http_url(&t.info.url))
+                .map(|t| PersistedTab {
+                    url: t.info.url.clone(),
+                    title: t.info.title.clone(),
+                    active: t.info.active,
+                })
+                .collect()
+        };
+        let path = session_file_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&tabs) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    /// Restores the previous session's tabs (active tab live, background tabs sleeping for zero startup overhead).
+    /// Falls back to opening a single start tab if no saved session exists.
+    pub fn restore_or_create_initial_tab(&self, app: &AppHandle) -> Result<(), String> {
+        let path = session_file_path();
+        let saved: Vec<PersistedTab> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        let valid: Vec<PersistedTab> = saved
+            .into_iter()
+            .filter(|t| is_valid_http_url(&t.url))
+            .take(50)
+            .collect();
+
+        if valid.is_empty() {
+            let _ = self.create_tab(app, None)?;
+            return Ok(());
+        }
+
+        let active_idx = valid
+            .iter()
+            .position(|t| t.active)
+            .unwrap_or(valid.len() - 1);
+
+        let mut active_id_to_spawn = String::new();
+        let mut active_url_to_spawn = String::new();
+
+        {
+            let mut guard = self.inner.lock().unwrap();
+            for (idx, item) in valid.into_iter().enumerate() {
+                let tab_id = format!("tab-{}", Uuid::new_v4().simple());
+                let is_active = idx == active_idx;
+                let favicon = Self::first_party_favicon(&item.url);
+                if is_active {
+                    active_id_to_spawn = tab_id.clone();
+                    active_url_to_spawn = item.url.clone();
+                }
+                guard.tabs.push(TabEntry {
+                    info: TabInfo {
+                        id: tab_id,
+                        title: if item.title.is_empty() {
+                            item.url.clone()
+                        } else {
+                            item.title
+                        },
+                        url: item.url,
+                        favicon,
+                        active: is_active,
+                        sleeping: !is_active,
+                    },
+                    last_active: Instant::now(),
+                    playing_media: false,
+                    dirty_form: false,
+                });
+            }
+            guard.active_tab_id = Some(active_id_to_spawn.clone());
+        }
+
+        if let Err(e) = self.spawn_child_webview(app, &active_id_to_spawn, &active_url_to_spawn) {
+            eprintln!("[serna] failed to restore active tab webview: {}", e);
+        }
+        self.emit_tabs_updated(app);
+        Ok(())
+    }
+
     pub fn emit_tabs_updated(&self, app: &AppHandle) {
         let tabs = self.list_tabs();
         let _ = app.emit("tabs-updated", tabs);
+        self.save_session();
     }
 
     /// Background Tokio task that discards (closes) WebViews inactive for >5 minutes
@@ -544,9 +860,12 @@ impl TabManager {
                             entry.last_active = now;
                             continue;
                         }
-                        if !entry.info.sleeping
-                            && now.duration_since(entry.last_active) >= Duration::from_secs(IDLE_DISCARD_SECS)
-                        {
+                        if should_discard_tab(
+                            entry,
+                            active_id.as_deref(),
+                            now,
+                            Duration::from_secs(IDLE_DISCARD_SECS),
+                        ) {
                             entry.info.sleeping = true;
                             ids.push(entry.info.id.clone());
                         }
@@ -564,5 +883,387 @@ impl TabManager {
                 }
             }
         });
+    }
+}
+
+const MAX_WEBVIEW_MSG_BYTES: usize = 65_536;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_TITLE_CHARS: usize = 256;
+const MAX_TEXT_CHARS: usize = 16_000;
+const MAX_COOKIE_CHARS: usize = 4096;
+
+#[derive(Deserialize)]
+struct UntrustedWebviewEnvelope {
+    #[serde(default)]
+    __serna_msg: bool,
+    kind: String,
+    data: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct UntrustedStreamPayload {
+    url: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    referer: String,
+    #[serde(default)]
+    cookie: String,
+    #[serde(default)]
+    page_title: String,
+}
+
+#[derive(Deserialize)]
+struct UntrustedShortcutPayload {
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct UntrustedUrlPayload {
+    url: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct UntrustedContentPayload {
+    url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    has_password_field: bool,
+}
+
+#[derive(Deserialize)]
+struct UntrustedActivityPayload {
+    #[serde(default)]
+    playing_media: bool,
+    #[serde(default)]
+    dirty_form: bool,
+}
+
+fn should_discard_tab(
+    entry: &TabEntry,
+    active_tab_id: Option<&str>,
+    now: Instant,
+    idle_limit: Duration,
+) -> bool {
+    if active_tab_id == Some(entry.info.id.as_str()) {
+        return false;
+    }
+    if is_newtab_url(&entry.info.url) || entry.info.sleeping || entry.playing_media || entry.dirty_form {
+        return false;
+    }
+    now.duration_since(entry.last_active) >= idle_limit
+}
+
+fn is_valid_http_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+        return false;
+    }
+    Url::parse(raw)
+        .map(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .unwrap_or(false)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Handles messages arriving from WebView2's native `window.chrome.webview.postMessage` channel.
+/// Treats EVERY incoming message as completely untrusted page input:
+/// - `bound_tab_id` comes strictly from the Rust closure bound to that WebView (never from JS).
+/// - Strict size limits, URL scheme validation, and action allowlists are enforced.
+/// - Zero privileged browser operations (navigate, open URL, history search, AdBlock/DPI toggle) exist here.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn handle_untrusted_webview_message(
+    app: &AppHandle,
+    tm: &TabManager,
+    hv: &HistoryVault,
+    bound_tab_id: &str,
+    raw_msg: &str,
+) {
+    if raw_msg.len() > MAX_WEBVIEW_MSG_BYTES {
+        return;
+    }
+    let Ok(env) = serde_json::from_str::<UntrustedWebviewEnvelope>(raw_msg) else {
+        return;
+    };
+    if !env.__serna_msg {
+        return;
+    }
+
+    match env.kind.as_str() {
+        "stream" => {
+            let Ok(p) = serde_json::from_value::<UntrustedStreamPayload>(env.data) else {
+                return;
+            };
+            if !is_valid_http_url(&p.url) {
+                return;
+            }
+            let kind = match p.kind.to_ascii_lowercase().as_str() {
+                "m3u8" | "mpd" | "mp4" | "webm" => p.kind.to_ascii_lowercase(),
+                _ => "stream".to_string(),
+            };
+            let referer = if is_valid_http_url(&p.referer) {
+                p.referer
+            } else {
+                String::new()
+            };
+            tm.record_stream(
+                app,
+                DetectedStream {
+                    tab_id: bound_tab_id.to_string(),
+                    url: p.url,
+                    kind,
+                    referer,
+                    cookie: truncate_chars(&p.cookie, MAX_COOKIE_CHARS),
+                    page_title: truncate_chars(&p.page_title, MAX_TITLE_CHARS),
+                },
+            );
+        }
+        "shortcut" => {
+            // Only the currently focused/active tab may trigger keyboard shortcuts
+            if tm.active_tab_id().as_deref() != Some(bound_tab_id) {
+                return;
+            }
+            let Ok(p) = serde_json::from_value::<UntrustedShortcutPayload>(env.data) else {
+                return;
+            };
+            match p.action.as_str() {
+                "new-tab" => {
+                    let _ = tm.create_tab(app, None);
+                }
+                "close-tab" => {
+                    let _ = tm.close_tab(app, bound_tab_id);
+                }
+                "next-tab" => {
+                    let _ = tm.next_tab(app);
+                }
+                "prev-tab" => {
+                    let _ = tm.prev_tab(app);
+                }
+                "reload" => {
+                    let _ = tm.reload_active_tab(app);
+                }
+                "toggle-history" => {
+                    let _ = app.emit("shortcut-toggle-history", ());
+                }
+                _ => {}
+            }
+        }
+        "url" => {
+            let Ok(p) = serde_json::from_value::<UntrustedUrlPayload>(env.data) else {
+                return;
+            };
+            if !is_valid_http_url(&p.url) {
+                return;
+            }
+            let favicon = TabManager::first_party_favicon(&p.url);
+            tm.update_tab_url(app, bound_tab_id, p.url, favicon);
+            let title = truncate_chars(p.title.trim(), MAX_TITLE_CHARS);
+            if !title.is_empty() {
+                tm.update_tab_title(app, bound_tab_id, title);
+            }
+        }
+        "content" => {
+            let Ok(p) = serde_json::from_value::<UntrustedContentPayload>(env.data) else {
+                return;
+            };
+            if !is_valid_http_url(&p.url) {
+                return;
+            }
+            if p.has_password_field || hv.is_sensitive_url(&p.url) {
+                tm.clear_snapshot(bound_tab_id);
+                return;
+            }
+            let title = truncate_chars(p.title.trim(), MAX_TITLE_CHARS);
+            let text = truncate_chars(&p.text, MAX_TEXT_CHARS);
+            hv.record_page(&p.url, &title, &text, false);
+            tm.record_snapshot(PageContentSnapshot {
+                tab_id: bound_tab_id.to_string(),
+                title,
+                url: p.url,
+                text,
+            });
+        }
+        "activity" => {
+            let Ok(p) = serde_json::from_value::<UntrustedActivityPayload>(env.data) else {
+                return;
+            };
+            tm.update_tab_activity(bound_tab_id, p.playing_media, p.dirty_form);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_oauth_and_blank_popups_are_allowed_natively() {
+        assert!(should_allow_native_popup("about:blank", false));
+        assert!(should_allow_native_popup("https://accounts.google.com/o/oauth2/v2/auth", false));
+        assert!(should_allow_native_popup("https://example.com/pay", true));
+        assert!(!should_allow_native_popup("https://example.com/article", false));
+    }
+
+    #[test]
+    fn test_proxy_args_block_webrtc_non_proxied_udp_leaks() {
+        assert!(PROXY_BROWSER_ARGS.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        assert!(PROXY_BROWSER_ARGS.contains("MAP * ~NOTFOUND"));
+    }
+
+    #[test]
+    fn test_hibernation_skips_playing_media_and_dirty_forms() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(600);
+        let limit = Duration::from_secs(IDLE_DISCARD_SECS);
+
+        let make_entry = |id: &str, playing: bool, dirty: bool| TabEntry {
+            info: TabInfo {
+                id: id.to_string(),
+                title: id.to_string(),
+                url: "https://example.com".to_string(),
+                favicon: None,
+                active: false,
+                sleeping: false,
+            },
+            last_active: old,
+            playing_media: playing,
+            dirty_form: dirty,
+        };
+
+        let idle_tab = make_entry("tab-idle", false, false);
+        let media_tab = make_entry("tab-music", true, false);
+        let form_tab = make_entry("tab-form", false, true);
+
+        assert!(should_discard_tab(&idle_tab, Some("tab-active"), now, limit));
+        assert!(!should_discard_tab(&media_tab, Some("tab-active"), now, limit));
+        assert!(!should_discard_tab(&form_tab, Some("tab-active"), now, limit));
+        assert!(!should_discard_tab(&idle_tab, Some("tab-idle"), now, limit));
+    }
+
+    #[test]
+    fn test_normalize_url_encodes_special_search_chars() {
+        let out = TabManager::normalize_url("C# & .NET 100%");
+        let parsed = Url::parse(&out).expect("valid search url");
+        let q = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(q.as_deref(), Some("C# & .NET 100%"));
+        assert!(out.contains("C%23"));
+        assert!(out.contains("%26"));
+    }
+
+    #[test]
+    fn test_first_party_favicon_never_leaks_to_google() {
+        let fav = TabManager::first_party_favicon("https://example.org/docs/page").unwrap();
+        assert_eq!(fav, "https://example.org/favicon.ico");
+        assert!(!fav.contains("google.com"));
+        assert!(TabManager::first_party_favicon("javascript:alert(1)").is_none());
+    }
+
+    #[test]
+    fn test_is_valid_http_url_rejects_dangerous_schemes() {
+        assert!(is_valid_http_url("https://example.com/video.m3u8"));
+        assert!(is_valid_http_url("http://example.org/watch"));
+        assert!(!is_valid_http_url("javascript:alert(1)"));
+        assert!(!is_valid_http_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_valid_http_url("data:text/html,<h1>x</h1>"));
+        assert!(!is_valid_http_url(""));
+        assert!(!is_valid_http_url(&format!("https://example.com/{}", "a".repeat(3000))));
+    }
+
+    #[test]
+    fn test_init_script_contains_zero_secrets_or_bridge_urls() {
+        let js = build_init_script();
+        assert!(!js.contains("10811"), "init script must not reference bridge port 10811");
+        assert!(!js.contains("BRIDGE_TOKEN"), "init script must not contain any secret token");
+        assert!(!js.contains("?token="), "init script must not pass tokens in URLs");
+        assert!(js.contains("window.chrome.webview.postMessage"));
+    }
+
+    #[test]
+    fn test_get_active_content_redacts_sensitive_and_excluded_sites() {
+        let tmp_dir = std::env::temp_dir().join(format!("serna-mcp-redact-{}", uuid::Uuid::new_v4()));
+        let hv = HistoryVault::with_dir(tmp_dir.clone());
+        hv.add_excluded_domain("intranet.corp.test").unwrap();
+        let tm = TabManager::new(hv);
+
+        // Register a mock active tab
+        {
+            let mut guard = tm.inner.lock().unwrap();
+            guard.active_tab_id = Some("tab-1".to_string());
+            guard.tabs.push(TabEntry {
+                info: TabInfo {
+                    id: "tab-1".to_string(),
+                    title: "Garanti BBVA".to_string(),
+                    url: "https://sub.garantibbva.com.tr/hesap".to_string(),
+                    favicon: None,
+                    active: true,
+                    sleeping: false,
+                },
+                last_active: Instant::now(),
+                playing_media: false,
+                dirty_form: false,
+            });
+        }
+
+        // Attempt to record banking snapshot -> must be ignored & redacted
+        tm.record_snapshot(PageContentSnapshot {
+            tab_id: "tab-1".to_string(),
+            title: "Garanti BBVA".to_string(),
+            url: "https://sub.garantibbva.com.tr/hesap".to_string(),
+            text: "Bakiye: 999999 TL".to_string(),
+        });
+        let bank_res = tm.get_active_content();
+        assert_eq!(bank_res["text"], "");
+        assert_eq!(bank_res["redacted"], true);
+
+        // Webmail must also be redacted
+        {
+            let mut guard = tm.inner.lock().unwrap();
+            guard.tabs[0].info.url = "https://mail.google.com/mail/u/0/#inbox".to_string();
+        }
+        tm.record_snapshot(PageContentSnapshot {
+            tab_id: "tab-1".to_string(),
+            title: "Inbox".to_string(),
+            url: "https://mail.google.com/mail/u/0/#inbox".to_string(),
+            text: "Private email body".to_string(),
+        });
+        let mail_res = tm.get_active_content();
+        assert_eq!(mail_res["text"], "");
+        assert_eq!(mail_res["redacted"], true);
+
+        // User-excluded domain must also be redacted
+        {
+            let mut guard = tm.inner.lock().unwrap();
+            guard.tabs[0].info.url = "https://intranet.corp.test/hr".to_string();
+        }
+        let ex_res = tm.get_active_content();
+        assert_eq!(ex_res["text"], "");
+        assert_eq!(ex_res["redacted"], true);
+
+        // Normal public docs page must succeed
+        {
+            let mut guard = tm.inner.lock().unwrap();
+            guard.tabs[0].info.url = "https://doc.rust-lang.org/book/".to_string();
+        }
+        tm.record_snapshot(PageContentSnapshot {
+            tab_id: "tab-1".to_string(),
+            title: "The Rust Book".to_string(),
+            url: "https://doc.rust-lang.org/book/".to_string(),
+            text: "Ownership is Rust's most unique feature.".to_string(),
+        });
+        let ok_res = tm.get_active_content();
+        assert_eq!(ok_res["text"], "Ownership is Rust's most unique feature.");
+        assert!(ok_res.get("redacted").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
