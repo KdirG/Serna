@@ -35,7 +35,8 @@ func main() {
 	proxySrv := proxy.NewServer(socks5Addr, blocker, resolver)
 	control.Start(ctx, controlAPIAddr, proxySrv)
 
-	mcpSrv := mcp.NewServer(mcpSSEAddr, tauriBridgeAddr, proxySrv)
+	bridgeToken := os.Getenv("SERNA_BRIDGE_TOKEN")
+	mcpSrv := mcp.NewServer(mcpSSEAddr, tauriBridgeAddr, bridgeToken, proxySrv)
 	mcpSrv.Start(ctx)
 
 	if err := proxySrv.ListenAndServe(ctx); err != nil {

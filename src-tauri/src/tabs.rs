@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::scripts::build_init_script;
 
-pub const TOP_CHROME_HEIGHT: f64 = 84.0;
+pub const TOP_CHROME_HEIGHT: f64 = 80.0;
 pub const RIGHT_SIDEBAR_WIDTH: f64 = 360.0;
 pub const IDLE_DISCARD_SECS: u64 = 300; // 5 minutes
 
@@ -63,16 +63,17 @@ struct TabManagerInner {
 #[derive(Clone)]
 pub struct TabManager {
     inner: Arc<Mutex<TabManagerInner>>,
+    bridge_token: Arc<String>,
 }
 
 impl Default for TabManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(Uuid::new_v4().simple().to_string())
     }
 }
 
 impl TabManager {
-    pub fn new() -> Self {
+    pub fn new(bridge_token: String) -> Self {
         Self {
             inner: Arc::new(Mutex::new(TabManagerInner {
                 tabs: Vec::new(),
@@ -81,6 +82,7 @@ impl TabManager {
                 streams: Vec::new(),
                 snapshots: HashMap::new(),
             })),
+            bridge_token: Arc::new(bridge_token),
         }
     }
 
@@ -216,7 +218,7 @@ impl TabManager {
         let sidebar_open = self.is_sidebar_open();
         let (pos, size) = Self::compute_bounds(app, sidebar_open);
 
-        let init_js = build_init_script(tab_id);
+        let init_js = build_init_script(tab_id, &self.bridge_token);
         let tab_label = tab_id.to_string();
 
         // Clones for on_new_window

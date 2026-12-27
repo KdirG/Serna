@@ -8,33 +8,64 @@ import (
 	"io"
 	"log"
 	"net"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"serna-daemon/internal/adblock"
 	"serna-daemon/internal/doh"
+	"serna-daemon/internal/dpi"
 )
 
-// Server implements a thread-safe SOCKS5 proxy with atomic DPI Shield and Network AdBlocker toggles.
+// Server implements a thread-safe SOCKS5 proxy backed by a pluggable middleware pipeline:
+// 1) AdBlock Sinkhole middleware
+// 2) Multi-DoH (RFC 8484, Fail-Closed) + Adaptive DPI middleware
+// 3) Terminal dialer & full-duplex relay
 type Server struct {
 	Addr           string
 	DPIEnabled     atomic.Bool
 	AdblockEnabled atomic.Bool
 	Blocker        *adblock.Blocker
 	Resolver       *doh.Resolver
+	DPIEngine      *dpi.Engine
+
+	mwMu        sync.RWMutex
+	middlewares []ConnMiddleware
 }
 
 func NewServer(addr string, blocker *adblock.Blocker, resolver *doh.Resolver) *Server {
 	s := &Server{
-		Addr:     addr,
-		Blocker:  blocker,
-		Resolver: resolver,
+		Addr:      addr,
+		Blocker:   blocker,
+		Resolver:  resolver,
+		DPIEngine: dpi.NewEngine(),
 	}
 	s.DPIEnabled.Store(false)
 	s.AdblockEnabled.Store(true)
+
+	s.middlewares = []ConnMiddleware{
+		NewAdblockMiddleware(&s.AdblockEnabled, blocker),
+		NewDPIShieldMiddleware(&s.DPIEnabled, resolver, s.DPIEngine),
+	}
 	return s
+}
+
+// Use appends a pluggable ConnMiddleware to the proxy pipeline.
+func (s *Server) Use(mw ConnMiddleware) {
+	if mw == nil {
+		return
+	}
+	s.mwMu.Lock()
+	s.middlewares = append(s.middlewares, mw)
+	s.mwMu.Unlock()
+}
+
+func (s *Server) snapshotMiddlewares() []ConnMiddleware {
+	s.mwMu.RLock()
+	defer s.mwMu.RUnlock()
+	out := make([]ConnMiddleware, len(s.middlewares))
+	copy(out, s.middlewares)
+	return out
 }
 
 func (s *Server) ToggleDPI() bool {
@@ -79,7 +110,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 func (s *Server) handleConn(ctx context.Context, client net.Conn) {
-	defer client.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[socks5] recovered panic in connection handler: %v", r)
+		}
+		_ = client.Close()
+	}()
 
 	if tcpConn, ok := client.(*net.TCPConn); ok {
 		_ = tcpConn.SetNoDelay(true)
@@ -149,130 +185,74 @@ func (s *Server) handleConn(ctx context.Context, client net.Conn) {
 	}
 	port := int(binary.BigEndian.Uint16(portBuf))
 
-	// 3. Network AdBlocker Sinkhole Check
-	if s.AdblockEnabled.Load() && s.Blocker.IsBlocked(host) {
-		// 0x02: Connection not allowed by ruleset
-		_, _ = client.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
+	cc := &ConnContext{
+		Ctx:    ctx,
+		Client: client,
+		Host:   host,
+		Port:   port,
+		Values: make(map[string]any),
 	}
 
-	// 4. Dial Upstream (DPI Shield vs Pass-through)
-	dpiOn := s.DPIEnabled.Load() && !isLocalhost(host)
-	dialAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	_ = runMiddlewareChain(cc, s.snapshotMiddlewares(), s.dialAndRelay)
+}
 
-	if dpiOn {
-		resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ip, err := s.Resolver.Resolve(resolveCtx, host)
-		cancel()
-		if err == nil && ip != "" {
-			dialAddr = net.JoinHostPort(ip, strconv.Itoa(port))
+func (s *Server) dialAndRelay(cc *ConnContext) error {
+	target := cc.TargetAddr()
+	dialUpstream := func(dctx context.Context) (net.Conn, error) {
+		dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+		conn, err := dialer.DialContext(dctx, "tcp", target)
+		if err != nil {
+			return nil, err
+		}
+		if tcpUp, ok := conn.(*net.TCPConn); ok {
+			_ = tcpUp.SetNoDelay(true)
+		}
+		return conn, nil
+	}
+
+	var upstream net.Conn
+	var err error
+	if cc.CustomConnect != nil {
+		upstream, err = cc.CustomConnect(dialUpstream)
+		if err != nil {
+			return err
+		}
+	} else {
+		upstream, err = dialUpstream(cc.Ctx)
+		if err != nil {
+			_ = cc.ReplySOCKS5(0x04)
+			return err
+		}
+		if err := cc.ReplySOCKS5(0x00); err != nil {
+			_ = upstream.Close()
+			return err
 		}
 	}
-
-	upstream, err := net.DialTimeout("tcp", dialAddr, 10*time.Second)
-	if err != nil {
-		// 0x04: Host unreachable
-		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
+	cc.Upstream = upstream
 	defer upstream.Close()
 
-	if tcpUp, ok := upstream.(*net.TCPConn); ok {
-		_ = tcpUp.SetNoDelay(true)
-	}
-
-	// Reply success: [0x05, 0x00, 0x00, 0x01, 0,0,0,0, 0,0]
-	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return
-	}
-
-	// 5. DPI Shield TLS ClientHello Fragmentation (SNI Split)
-	if dpiOn && port == 443 {
-		if err := forwardFirstPacketFragmented(client, upstream); err != nil {
-			return
-		}
-	}
-
-	// 6. Full-duplex bidirectional relay
+	// Full-duplex bidirectional relay
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(upstream, cc.Client)
 		if tcpUp, ok := upstream.(*net.TCPConn); ok {
 			_ = tcpUp.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
-		if tcpClient, ok := client.(*net.TCPConn); ok {
+		_, _ = io.Copy(cc.Client, upstream)
+		if tcpClient, ok := cc.Client.(*net.TCPConn); ok {
 			_ = tcpClient.CloseWrite()
 		}
 	}()
 	wg.Wait()
-}
-
-// forwardFirstPacketFragmented reads the initial payload from client; if it's a TLS ClientHello
-// (0x16 0x03 ...), it splits it into small TCP segments with TCP_NODELAY to bypass SNI DPI.
-func forwardFirstPacketFragmented(client, upstream net.Conn) error {
-	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	buf := make([]byte, 16384)
-	n, err := client.Read(buf)
-	_ = client.SetReadDeadline(time.Time{})
-	if err != nil {
-		return err
-	}
-	data := buf[:n]
-
-	// Check if TLS Handshake record (ContentType 0x16, Version 0x03 0x01..0x04)
-	if n > 10 && data[0] == 0x16 && data[1] == 0x03 {
-		// Split TLS record header + ClientHello into small fragments so SNI spans segments
-		chunkSizes := []int{2, 3, 4, 5, 8}
-		offset := 0
-		for _, sz := range chunkSizes {
-			if offset >= n {
-				break
-			}
-			end := offset + sz
-			if end > n {
-				end = n
-			}
-			if _, werr := upstream.Write(data[offset:end]); werr != nil {
-				return werr
-			}
-			offset = end
-			time.Sleep(1 * time.Millisecond)
-		}
-		// Send remaining ClientHello in 16-byte chunks to ensure SNI extension is split
-		for offset < n {
-			end := offset + 16
-			if end > n {
-				end = n
-			}
-			if _, werr := upstream.Write(data[offset:end]); werr != nil {
-				return werr
-			}
-			offset = end
-		}
-		return nil
-	}
-
-	_, err = upstream.Write(data)
-	return err
-}
-
-func isLocalhost(host string) bool {
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return true
-	}
-	return false
+	return nil
 }
 
 // String helper for debug logs
 func (s *Server) StatusString() string {
-	return fmt.Sprintf("dpi=%v adblock=%v", s.DPIEnabled.Load(), s.AdblockEnabled.Load())
+	return fmt.Sprintf("dpi=%v adblock=%v doh=%s", s.DPIEnabled.Load(), s.AdblockEnabled.Load(), s.Resolver.ActiveProvider())
 }

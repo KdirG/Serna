@@ -1,7 +1,9 @@
 mod bridge;
 mod downloader;
+mod history;
 mod scripts;
 mod tabs;
+mod userscripts;
 
 use std::sync::Mutex;
 
@@ -10,6 +12,7 @@ use tauri_plugin_shell::process::CommandChild;
 use tauri_plugin_shell::ShellExt;
 
 use crate::downloader::DownloadManager;
+use crate::history::{HistorySearchHit, HistoryStatus, HistoryVault};
 use crate::tabs::{DetectedStream, TabInfo, TabManager};
 
 struct ManagedDaemon(Mutex<Option<CommandChild>>);
@@ -105,16 +108,68 @@ fn resize_active_webview(
     state.resize_active_webview(&app, sidebar_open)
 }
 
+#[tauri::command]
+fn history_status(state: State<'_, HistoryVault>) -> HistoryStatus {
+    state.status()
+}
+
+#[tauri::command]
+fn history_set_enabled(state: State<'_, HistoryVault>, enabled: bool) -> Result<HistoryStatus, String> {
+    state.set_enabled(enabled)
+}
+
+#[tauri::command]
+fn history_set_mcp_access(state: State<'_, HistoryVault>, allowed: bool) -> Result<HistoryStatus, String> {
+    state.set_mcp_access(allowed)
+}
+
+#[tauri::command]
+fn history_lock(state: State<'_, HistoryVault>) -> Result<HistoryStatus, String> {
+    state.lock()
+}
+
+#[tauri::command]
+fn history_unlock(state: State<'_, HistoryVault>) -> Result<HistoryStatus, String> {
+    state.unlock()
+}
+
+#[tauri::command]
+fn history_search(
+    state: State<'_, HistoryVault>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<HistorySearchHit>, String> {
+    state.search(&query, limit.unwrap_or(25))
+}
+
+#[tauri::command]
+fn history_exclude_domain(state: State<'_, HistoryVault>, domain: String) -> Result<HistoryStatus, String> {
+    state.add_excluded_domain(&domain)
+}
+
+#[tauri::command]
+fn history_remove_excluded_domain(state: State<'_, HistoryVault>, domain: String) -> Result<HistoryStatus, String> {
+    state.remove_excluded_domain(&domain)
+}
+
+#[tauri::command]
+fn history_clear_all(state: State<'_, HistoryVault>) -> Result<HistoryStatus, String> {
+    state.clear_all()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let tab_manager = TabManager::new();
+    let bridge_token = uuid::Uuid::new_v4().simple().to_string();
+    let tab_manager = TabManager::new(bridge_token.clone());
     let download_manager = DownloadManager::new();
+    let history_vault = HistoryVault::new();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(tab_manager.clone())
         .manage(download_manager.clone())
+        .manage(history_vault.clone())
         .manage(ManagedDaemon(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             create_tab,
@@ -130,6 +185,15 @@ pub fn run() {
             go_forward,
             reload_tab,
             resize_active_webview,
+            history_status,
+            history_set_enabled,
+            history_set_mcp_access,
+            history_lock,
+            history_unlock,
+            history_search,
+            history_exclude_domain,
+            history_remove_excluded_domain,
+            history_clear_all,
             downloader::download_media,
             downloader::enqueue_downloads,
             downloader::pause_download,
@@ -139,14 +203,19 @@ pub fn run() {
             downloader::get_download_folder,
             downloader::pick_download_folder,
             downloader::open_download_folder,
-            downloader::delete_downloaded_file
+            downloader::delete_downloaded_file,
+            userscripts::list_userscripts,
+            userscripts::open_userscripts_folder
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
 
-            // 1. Spawn Go network & MCP sidecar daemon (`serna-daemon`)
+            // 0. Ensure ~/.serna/scripts/ exists and seed default userscripts on first run
+            userscripts::ensure_default_scripts();
+
+            // 1. Spawn Go network & MCP sidecar daemon (`serna-daemon`) with session bridge token
             match handle.shell().sidecar("serna-daemon") {
-                Ok(cmd) => match cmd.spawn() {
+                Ok(cmd) => match cmd.env("SERNA_BRIDGE_TOKEN", &bridge_token).spawn() {
                     Ok((_rx, child)) => {
                         if let Some(managed) = handle.try_state::<ManagedDaemon>() {
                             *managed.0.lock().unwrap() = Some(child);
@@ -161,11 +230,17 @@ pub fn run() {
                 }
             }
 
-            // 2. Start local Rust HTTP bridge for Go MCP server & WebView IPC
-            bridge::start_bridge(handle.clone(), tab_manager.clone());
+            // 2. Start token-authenticated local Rust HTTP bridge for Go MCP server & WebView IPC
+            bridge::start_bridge(
+                handle.clone(),
+                tab_manager.clone(),
+                history_vault.clone(),
+                bridge_token.clone(),
+            );
 
-            // 3. Start 5-minute idle tab RAM saver background task
+            // 3. Start 5-minute idle tab RAM saver & 2-minute encrypted history auto-flush tasks
             tab_manager.start_ram_saver_task(handle.clone());
+            history_vault.start_auto_flush_task();
 
             // 4. Listen to main window resize events to keep active WebView bounds aligned
             let main_win = handle
@@ -194,6 +269,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit | RunEvent::ExitRequested { .. } = event {
+            if let Some(hv) = app_handle.try_state::<HistoryVault>() {
+                let _ = hv.flush_if_dirty();
+            }
             if let Some(dm) = app_handle.try_state::<DownloadManager>() {
                 dm.kill_all();
             }

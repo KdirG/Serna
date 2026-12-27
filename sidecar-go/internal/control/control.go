@@ -11,9 +11,11 @@ import (
 )
 
 type StatusResponse struct {
-	DPIEnabled          bool `json:"dpi_enabled"`
-	AdblockEnabled      bool `json:"adblock_enabled"`
-	BlockedDomainsCount int  `json:"blocked_domains_count"`
+	DPIEnabled          bool   `json:"dpi_enabled"`
+	AdblockEnabled      bool   `json:"adblock_enabled"`
+	BlockedDomainsCount int    `json:"blocked_domains_count"`
+	DoHProvider         string `json:"doh_provider"`
+	DPILearnedHosts     int    `json:"dpi_learned_hosts"`
 }
 
 // Start launches the local HTTP control API on addr (default 127.0.0.1:10809).
@@ -26,6 +28,8 @@ func Start(ctx context.Context, addr string, srv *proxy.Server) *http.Server {
 			DPIEnabled:          srv.DPIEnabled.Load(),
 			AdblockEnabled:      srv.AdblockEnabled.Load(),
 			BlockedDomainsCount: srv.Blocker.Count(),
+			DoHProvider:         srv.Resolver.ActiveProvider(),
+			DPILearnedHosts:     srv.DPIEngine.LearnedHostsCount(),
 		})
 	}
 

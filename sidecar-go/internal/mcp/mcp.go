@@ -10,6 +10,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -42,18 +44,20 @@ type session struct {
 
 // Server exposes a lightweight Model Context Protocol (MCP) SSE server on 127.0.0.1:10810.
 type Server struct {
-	addr         string
-	tauriBridge  string
-	proxySrv     *proxy.Server
-	httpClient   *http.Client
-	mu           sync.RWMutex
-	sessions     map[string]*session
+	addr        string
+	tauriBridge string
+	bridgeToken string
+	proxySrv    *proxy.Server
+	httpClient  *http.Client
+	mu          sync.RWMutex
+	sessions    map[string]*session
 }
 
-func NewServer(addr, tauriBridge string, proxySrv *proxy.Server) *Server {
+func NewServer(addr, tauriBridge, bridgeToken string, proxySrv *proxy.Server) *Server {
 	return &Server{
 		addr:        addr,
 		tauriBridge: tauriBridge,
+		bridgeToken: bridgeToken,
 		proxySrv:    proxySrv,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 		sessions:    make(map[string]*session),
@@ -274,6 +278,15 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 	case "navigate":
 		return s.forwardToTauri(http.MethodPost, "/tabs/navigate", args)
 
+	case "search_history":
+		q, _ := args["query"].(string)
+		limit := 10
+		if lf, ok := args["limit"].(float64); ok && lf > 0 {
+			limit = int(lf)
+		}
+		path := fmt.Sprintf("/history/search?q=%s&limit=%s", url.QueryEscape(q), strconv.Itoa(limit))
+		return s.forwardToTauri(http.MethodGet, path, nil)
+
 	default:
 		return "unknown tool: " + name, true
 	}
@@ -291,6 +304,9 @@ func (s *Server) forwardToTauri(method, path string, body any) (string, bool) {
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if s.bridgeToken != "" {
+		req.Header.Set("X-Serna-Token", s.bridgeToken)
 	}
 
 	resp, err := s.httpClient.Do(req)
@@ -350,6 +366,18 @@ func toolDefinitions() []map[string]any {
 			"name":        "toggle_adblock",
 			"description": "Toggle the network-level SOCKS5 AdBlocker sinkhole.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "search_history",
+			"description": "Search the user's opt-in encrypted local full-text browsing history (SQLite FTS5). Requires both history indexing and MCP history access to be enabled by the user.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Full-text search query (leave empty for recent pages)"},
+					"limit": map[string]any{"type": "integer", "description": "Maximum number of results (default 10)"},
+				},
+				"required": []string{"query"},
+			},
 		},
 	}
 }

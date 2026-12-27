@@ -4,5 +4,7 @@ build/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/binaries/*.exe
+src-tauri/binaries/*.exe~
+.impeccable/
 *.log
 .DS_Store
