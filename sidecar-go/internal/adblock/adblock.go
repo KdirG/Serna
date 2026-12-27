@@ -2,20 +2,46 @@ package adblock
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Blocker provides fast O(1) domain and subdomain lookup for network-level ad blocking.
+type externalSource struct {
+	name     string
+	url      string
+	filename string
+}
+
+var externalSources = []externalSource{
+	{
+		name:     "StevenBlack",
+		url:      "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+		filename: "stevenblack-hosts.txt",
+	},
+	{
+		name:     "OISD-Small",
+		url:      "https://small.oisd.nl/domainswild2",
+		filename: "oisd-small-domains.txt",
+	},
+}
+
+// Blocker provides fast O(1) domain and subdomain lookup for network-level ad blocking,
+// backed by embedded rules, periodic StevenBlack + OISD updates, and a persistent per-site allowlist.
 type Blocker struct {
-	mu      sync.RWMutex
-	domains map[string]struct{}
+	mu        sync.RWMutex
+	domains   map[string]struct{}
+	allowlist map[string]struct{}
+	cacheDir  string
 }
 
 var defaultBlockedDomains = []string{
@@ -143,13 +169,24 @@ var defaultBlockedDomains = []string{
 	"an.yandex.ru",
 }
 
-// New creates a Blocker preloaded with the curated embedded ad/tracker domain list.
+// New creates a Blocker preloaded with the embedded domain list and persisted allowlist.
 func New() *Blocker {
+	return NewWithDir(defaultCacheDir())
+}
+
+// NewWithDir creates a Blocker storing cache and allowlist files inside dir (useful for tests).
+func NewWithDir(dir string) *Blocker {
 	m := make(map[string]struct{}, len(defaultBlockedDomains)*2)
 	for _, d := range defaultBlockedDomains {
 		m[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
 	}
-	return &Blocker{domains: m}
+	b := &Blocker{
+		domains:   m,
+		allowlist: make(map[string]struct{}),
+		cacheDir:  dir,
+	}
+	b.loadAllowlist()
+	return b
 }
 
 // Count returns the number of loaded blocked domains.
@@ -159,7 +196,45 @@ func (b *Blocker) Count() int {
 	return len(b.domains)
 }
 
-// IsBlocked returns true if host or any of its parent domains is in the blocklist.
+// AllowedDomains returns a sorted copy of all user-allowlisted domains.
+func (b *Blocker) AllowedDomains() []string {
+	b.mu.RLock()
+	out := make([]string, 0, len(b.allowlist))
+	for d := range b.allowlist {
+		out = append(out, d)
+	}
+	b.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// AllowDomain adds a domain (or URL's host) to the persistent allowlist so it and its subdomains bypass AdBlock.
+func (b *Blocker) AllowDomain(raw string) []string {
+	dom := normalizeDomain(raw)
+	if dom == "" {
+		return b.AllowedDomains()
+	}
+	b.mu.Lock()
+	b.allowlist[dom] = struct{}{}
+	b.mu.Unlock()
+	b.saveAllowlist()
+	return b.AllowedDomains()
+}
+
+// RemoveAllowedDomain removes a domain from the persistent allowlist.
+func (b *Blocker) RemoveAllowedDomain(raw string) []string {
+	dom := normalizeDomain(raw)
+	if dom == "" {
+		return b.AllowedDomains()
+	}
+	b.mu.Lock()
+	delete(b.allowlist, dom)
+	b.mu.Unlock()
+	b.saveAllowlist()
+	return b.AllowedDomains()
+}
+
+// IsBlocked returns true if host (or any parent domain) is in the blocklist and NOT in the allowlist.
 func (b *Blocker) IsBlocked(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	h = strings.TrimSuffix(h, ".")
@@ -170,74 +245,203 @@ func (b *Blocker) IsBlocked(host string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	if _, ok := b.domains[h]; ok {
+	if matchesDomainSet(h, b.allowlist) {
+		return false
+	}
+	return matchesDomainSet(h, b.domains)
+}
+
+func matchesDomainSet(host string, set map[string]struct{}) bool {
+	if len(set) == 0 {
+		return false
+	}
+	h := host
+	if _, ok := set[h]; ok {
 		return true
 	}
-
-	// Walk parent domains (e.g., sub.ads.example.com -> ads.example.com -> example.com)
 	for {
 		idx := strings.IndexByte(h, '.')
 		if idx == -1 || idx == len(h)-1 {
 			break
 		}
 		h = h[idx+1:]
-		if _, ok := b.domains[h]; ok {
+		if _, ok := set[h]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// LoadOrRefreshExternalAsync loads cached StevenBlack hosts if available, and
-// refreshes asynchronously if the cache is missing or older than 24 hours.
-func (b *Blocker) LoadOrRefreshExternalAsync() {
+// StartPeriodicRefresh loads cached StevenBlack & OISD blocklists immediately, refreshes
+// any stale (>24h) lists asynchronously, and repeats every 24 hours until ctx is cancelled.
+func (b *Blocker) StartPeriodicRefresh(ctx context.Context) {
 	go func() {
-		cachePath := getCachePath()
-		if cachePath == "" {
-			return
-		}
-
-		needDownload := true
-		if info, err := os.Stat(cachePath); err == nil {
-			if err := b.loadHostsFile(cachePath); err == nil {
-				log.Printf("[adblock] loaded cached blocklist (%d domains total)", b.Count())
-			}
-			if time.Since(info.ModTime()) < 24*time.Hour {
-				needDownload = false
-			}
-		}
-
-		if needDownload {
-			if err := b.downloadStevenBlack(cachePath); err != nil {
-				log.Printf("[adblock] background blocklist update skipped: %v", err)
+		b.refreshAll(ctx)
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			if err := b.loadHostsFile(cachePath); err == nil {
-				log.Printf("[adblock] refreshed StevenBlack blocklist (%d domains total)", b.Count())
+			case <-ticker.C:
+				b.refreshAll(ctx)
 			}
 		}
 	}()
 }
 
-func getCachePath() string {
+func (b *Blocker) refreshAll(ctx context.Context) {
+	if b.cacheDir == "" {
+		return
+	}
+	_ = os.MkdirAll(b.cacheDir, 0o755)
+
+	// 1. Load any existing cached lists right away so protection is instant
+	b.rebuildFromCachedFiles()
+
+	// 2. Download any missing or stale (>24h) source
+	anyUpdated := false
+	for _, src := range externalSources {
+		if ctx.Err() != nil {
+			return
+		}
+		dest := filepath.Join(b.cacheDir, src.filename)
+		needDownload := true
+		if info, err := os.Stat(dest); err == nil && time.Since(info.ModTime()) < 24*time.Hour {
+			needDownload = false
+		}
+		if needDownload {
+			if err := downloadFile(ctx, src.url, dest); err != nil {
+				log.Printf("[adblock] %s update skipped: %v", src.name, err)
+				continue
+			}
+			anyUpdated = true
+			log.Printf("[adblock] downloaded fresh %s blocklist", src.name)
+		}
+	}
+
+	if anyUpdated {
+		b.rebuildFromCachedFiles()
+	}
+}
+
+func (b *Blocker) rebuildFromCachedFiles() {
+	merged := make(map[string]struct{}, 120000)
+	for _, d := range defaultBlockedDomains {
+		merged[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
+	}
+
+	loadedSources := 0
+	for _, src := range externalSources {
+		path := filepath.Join(b.cacheDir, src.filename)
+		if n, err := parseBlocklistFile(path, merged); err == nil && n > 0 {
+			loadedSources++
+		}
+	}
+
+	b.mu.Lock()
+	b.domains = merged
+	b.mu.Unlock()
+
+	if loadedSources > 0 {
+		log.Printf("[adblock] active blocklist rebuilt from %d external source(s) (%d domains total)", loadedSources, len(merged))
+	}
+}
+
+func defaultCacheDir() string {
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		return ""
 	}
 	appDir := filepath.Join(dir, "serna-browser")
 	_ = os.MkdirAll(appDir, 0o755)
-	return filepath.Join(appDir, "stevenblack-hosts.txt")
+	return appDir
 }
 
-func (b *Blocker) downloadStevenBlack(dest string) error {
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get("https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts")
+func (b *Blocker) allowlistPath() string {
+	if b.cacheDir == "" {
+		return ""
+	}
+	return filepath.Join(b.cacheDir, "adblock-allowlist.json")
+}
+
+func (b *Blocker) loadAllowlist() {
+	p := b.allowlistPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return
+	}
+	b.mu.Lock()
+	for _, d := range list {
+		if norm := normalizeDomain(d); norm != "" {
+			b.allowlist[norm] = struct{}{}
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *Blocker) saveAllowlist() {
+	p := b.allowlistPath()
+	if p == "" {
+		return
+	}
+	_ = os.MkdirAll(b.cacheDir, 0o755)
+	list := b.AllowedDomains()
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, p)
+	}
+}
+
+func normalizeDomain(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = strings.ToLower(u.Hostname())
+		}
+	}
+	s = strings.TrimPrefix(s, "*.")
+	s = strings.TrimPrefix(s, "www.")
+	s = strings.TrimSuffix(s, ".")
+	if idx := strings.IndexByte(s, '/'); idx != -1 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, ':'); idx != -1 {
+		s = s[:idx]
+	}
+	if s == "" || s == "localhost" || s == "0.0.0.0" || s == "local" {
+		return ""
+	}
+	return s
+}
+
+func downloadFile(ctx context.Context, srcURL, dest string) error {
+	client := &http.Client{Timeout: 25 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return io.ErrUnexpectedEOF
 	}
 
 	tmp := dest + ".tmp"
@@ -245,7 +449,7 @@ func (b *Blocker) downloadStevenBlack(dest string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, io.LimitReader(resp.Body, 16*1024*1024)); err != nil {
+	if _, err := io.Copy(f, io.LimitReader(resp.Body, 24*1024*1024)); err != nil {
 		f.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -257,44 +461,39 @@ func (b *Blocker) downloadStevenBlack(dest string) error {
 	return os.Rename(tmp, dest)
 }
 
-func (b *Blocker) loadHostsFile(path string) error {
+// parseBlocklistFile parses both hosts format (`0.0.0.0 domain.com`) and OISD domainswild2 format (`*.domain.com` / `domain.com`).
+func parseBlocklistFile(path string, out map[string]struct{}) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer f.Close()
 
-	parsed := make([]string, 0, 50000)
+	added := 0
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
 			continue
 		}
 		if idx := strings.IndexByte(line, '#'); idx != -1 {
 			line = strings.TrimSpace(line[:idx])
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		var domain string
+		if len(fields) >= 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1") {
+			domain = fields[1]
+		} else if len(fields) == 1 {
+			domain = fields[0]
+		} else {
 			continue
 		}
-		if fields[0] != "0.0.0.0" && fields[0] != "127.0.0.1" {
+		domain = strings.ToLower(strings.TrimPrefix(strings.TrimSuffix(domain, "."), "*."))
+		if domain == "" || domain == "localhost" || domain == "0.0.0.0" || domain == "local" || !strings.Contains(domain, ".") {
 			continue
 		}
-		domain := strings.ToLower(strings.TrimSuffix(fields[1], "."))
-		if domain == "" || domain == "localhost" || domain == "0.0.0.0" || domain == "local" {
-			continue
-		}
-		parsed = append(parsed, domain)
+		out[domain] = struct{}{}
+		added++
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-
-	b.mu.Lock()
-	for _, d := range parsed {
-		b.domains[d] = struct{}{}
-	}
-	b.mu.Unlock()
-	return nil
+	return added, scanner.Err()
 }
