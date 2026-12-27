@@ -1,4 +1,5 @@
 export type Locale = 'tr' | 'en';
+export type Dictionary = Messages;
 
 export interface Messages {
   // Brand & Top Chrome
