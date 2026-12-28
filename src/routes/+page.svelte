@@ -1003,8 +1003,8 @@
 <!-- Screen-reader live region for shield/daemon/copy announcements -->
 <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
 
-<!-- Main Shell: Strict 80px Obsidian Top Chrome + Collapsible 360px Right Sidebar (Zero HWND Airspace Overlap) -->
-<div class="relative w-screen h-screen bg-zinc-950 text-zinc-100 overflow-hidden">
+<!-- Main Shell: Strict 80px Translucent Top Chrome + Collapsible 360px Right Sidebar (Windows 11 Mica / Acrylic) -->
+<div class="relative w-screen h-screen bg-zinc-950/45 text-zinc-100 overflow-hidden">
   {#if !isFullscreen}
     <TopChrome
       {t}
@@ -1046,7 +1046,7 @@
   {/if}
 
   <!-- Main Content Area (WebView2 native HWND renders on the left; Sidebar occupies exact 360px right) -->
-  <main class="relative w-full {isFullscreen ? 'h-screen' : 'h-[calc(100vh-80px)]'} bg-zinc-950">
+  <main class="relative w-full {isFullscreen ? 'h-screen' : 'h-[calc(100vh-80px)]'} bg-transparent">
     {#if tabError}
       <div
         role="alert"
@@ -1067,65 +1067,84 @@
     {/if}
     <!-- Serna Start / New Tab Screen (visible whenever active tab is serna://newtab or no WebView covers viewport) -->
     <div
-      class="h-full flex items-center justify-center p-6"
+      class="serna-start-glow h-full flex items-center justify-center p-6"
       style="margin-right: {sidebarOpen ? '360px' : '0px'};"
     >
-      <div class="max-w-lg w-full text-center space-y-5">
-        <img
-          src="/serna-icon.png"
-          alt=""
-          width="48"
-          height="48"
-          class="w-12 h-12 rounded-[12px] mx-auto"
-        />
-        <div class="space-y-1.5">
-          <h1 class="text-lg font-semibold text-zinc-100">{t.emptyHeadline}</h1>
-          <p class="text-xs text-zinc-300 leading-relaxed">{t.emptySubline}</p>
+      <div class="serna-enter max-w-xl w-full text-center space-y-6">
+        <div class="space-y-3">
+          <div class="relative inline-flex items-center justify-center">
+            <img
+              src="/serna-icon.png"
+              alt=""
+              width="52"
+              height="52"
+              class="w-[52px] h-[52px] rounded-2xl shadow-[0_12px_32px_-8px_rgba(56,189,248,0.45)] ring-1 ring-white/15"
+            />
+          </div>
+          <div class="space-y-1">
+            <h1 class="text-xl font-semibold tracking-[-0.02em] text-zinc-50">
+              {t.emptyHeadline}
+            </h1>
+            <p class="text-xs text-zinc-400 max-w-md mx-auto leading-relaxed">
+              {t.emptySubline}
+            </p>
+          </div>
         </div>
 
-        <form onsubmit={handleStartSearch} class="w-full max-w-md mx-auto flex items-center gap-2">
-          <input
-            type="text"
-            bind:value={startQuery}
-            placeholder={t.addressBarPlaceholder}
-            aria-label={t.addressBarLabel}
-            class="flex-1 h-10 px-3.5 rounded-xl bg-zinc-900 border border-zinc-700 focus:border-sky-400 text-sm text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
-          />
-          <Button
-            type="submit"
-            disabled={!inTauri || !startQuery.trim()}
-            class="h-10 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 text-sky-950 font-semibold"
-          >
-            {t.search}
-          </Button>
+        <form onsubmit={handleStartSearch} class="w-full max-w-lg mx-auto">
+          <div class="serna-search-beam">
+            <div class="relative flex items-center gap-2 p-1.5 rounded-[15px] bg-zinc-950/88">
+              <input
+                type="text"
+                bind:value={startQuery}
+                placeholder={t.addressBarPlaceholder}
+                aria-label={t.addressBarLabel}
+                class="flex-1 h-9 px-3.5 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+              />
+              <Button
+                type="submit"
+                disabled={!inTauri || !startQuery.trim()}
+                class="h-9 px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-sky-950 font-semibold transition-colors shrink-0"
+              >
+                {t.search}
+              </Button>
+            </div>
+          </div>
         </form>
 
         {#if bookmarks.length > 0}
-          <div class="max-w-md mx-auto pt-1 flex flex-wrap items-center justify-center gap-2">
+          <div class="max-w-lg mx-auto flex flex-wrap items-center justify-center gap-2">
             {#each bookmarks.slice(0, 8) as bm (bm.url)}
               <button
                 type="button"
                 onclick={() => openStartUrl(bm.url)}
                 title={bm.url}
-                class="px-3 h-8 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-zinc-200 max-w-[160px] truncate transition-colors cursor-pointer"
+                class="inline-flex items-center gap-1.5 px-3 h-8 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.09] hover:border-white/20 text-xs text-zinc-200 hover:text-white max-w-[175px] truncate transition-all duration-150 hover:-translate-y-0.5 cursor-pointer"
               >
-                ★ {bm.title}
+                <span class="text-amber-400 text-[11px] shrink-0" aria-hidden="true">★</span>
+                <span class="truncate">{bm.title}</span>
               </button>
             {/each}
           </div>
         {/if}
 
-        <div class="flex flex-col items-center gap-2 pt-1">
-          <p class="text-xs text-zinc-400 inline-flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center justify-center gap-2 pt-1 text-[11px] text-zinc-400">
+          <span class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full bg-white/[0.04] border border-white/[0.08] text-zinc-300">
             <span
-              class="size-2 rounded-full {daemonConnected ? 'bg-emerald-400' : 'bg-rose-400'}"
+              class="size-1.5 rounded-full {daemonConnected ? 'bg-emerald-400' : 'bg-rose-400'}"
               aria-hidden="true"
             ></span>
             <span>{daemonConnected ? t.emptyShieldSummaryOn : t.emptyShieldSummaryOff}</span>
-          </p>
-
+          </span>
+          <span class="inline-flex items-center gap-1 px-2.5 h-7 rounded-full bg-white/[0.03] border border-white/[0.07]">
+            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+T</kbd>
+            <span class="text-zinc-500">·</span>
+            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+H</kbd>
+            <span class="text-zinc-500">·</span>
+            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+J</kbd>
+          </span>
           {#if !inTauri}
-            <p class="text-xs text-zinc-400">{t.previewModeNotice}</p>
+            <span class="text-xs text-zinc-400">{t.previewModeNotice}</span>
           {/if}
         </div>
       </div>
@@ -1136,11 +1155,11 @@
       <aside
         id="serna-sidebar"
         aria-label={sidebarPanel === 'history' ? t.historyPanelTitle : t.mediaPanelTitle}
-        class="fixed top-[80px] right-0 bottom-0 w-[360px] bg-zinc-900 border-l border-zinc-700 flex flex-col overflow-hidden"
+        class="fixed top-[80px] right-0 bottom-0 w-[360px] bg-zinc-950/55 border-l border-white/10 flex flex-col overflow-hidden"
       >
         <!-- Contextual Sidebar Header -->
         <div
-          class="px-3.5 py-2.5 border-b border-zinc-700 flex items-center justify-between bg-zinc-950/80 gap-2 select-none shrink-0"
+          class="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between bg-zinc-950/35 gap-2 select-none shrink-0"
         >
           <div class="flex items-center gap-2 min-w-0">
             <div class="size-7 rounded-md bg-zinc-800 border border-zinc-700 text-sky-300 flex items-center justify-center shrink-0">

@@ -266,6 +266,16 @@ impl TabManager {
             .map(|t| t.info.title.clone())
     }
 
+    pub fn tab_url(&self, tab_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .find(|t| t.info.id == tab_id)
+            .map(|t| t.info.url.clone())
+    }
+
     pub fn is_sidebar_open(&self) -> bool {
         self.inner.lock().unwrap().sidebar_open
     }
@@ -494,6 +504,7 @@ impl TabManager {
         use webview2_com::{
             take_pwstr, ContainsFullScreenElementChangedEventHandler,
             WebMessageReceivedEventHandler, WebResourceResponseReceivedEventHandler,
+            WebResourceResponseViewGetContentCompletedHandler,
         };
         use windows_core::{Interface, BOOL, HSTRING, PWSTR};
 
@@ -550,45 +561,80 @@ impl TabManager {
                 ));
                 let _ = core_wv.add_ContainsFullScreenElementChanged(&fs_handler, &mut fs_token);
 
-                // Native network-level stream sniffer (captures cross-origin iframes & extensionless HLS/DASH Content-Types)
+                // Native network-level stream sniffer (captures cross-origin iframes, extensionless HLS/DASH,
+                // and disguised playlists like .txt/.png/text/plain whose body starts with #EXTM3U or <MPD)
                 if let Ok(core_wv2) = core_wv.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2>() {
                     let mut net_token = 0i64;
                     let net_handler = WebResourceResponseReceivedEventHandler::create(Box::new(
                         move |_sender, args| {
                             if let Some(args) = args {
                                 if let (Ok(req), Ok(resp)) = (args.Request(), args.Response()) {
+                                    let mut status_code = 0i32;
+                                    let _ = resp.StatusCode(&mut status_code);
+                                    if status_code != 200 && status_code != 206 {
+                                        return Ok(());
+                                    }
+
                                     let mut uri_raw = PWSTR::null();
                                     if req.Uri(&mut uri_raw).is_ok() {
                                         let uri = take_pwstr(uri_raw);
                                         let mut content_type = String::new();
+                                        let mut content_length: u64 = 0;
+                                        let mut content_range = String::new();
                                         if let Ok(resp_headers) = resp.Headers() {
                                             let mut ct_raw = PWSTR::null();
                                             let ct_name = HSTRING::from("Content-Type");
                                             if resp_headers.GetHeader(&ct_name, &mut ct_raw).is_ok() {
                                                 content_type = take_pwstr(ct_raw);
                                             }
+                                            let mut cl_raw = PWSTR::null();
+                                            let cl_name = HSTRING::from("Content-Length");
+                                            if resp_headers.GetHeader(&cl_name, &mut cl_raw).is_ok() {
+                                                content_length = take_pwstr(cl_raw).trim().parse::<u64>().unwrap_or(0);
+                                            }
+                                            let mut cr_raw = PWSTR::null();
+                                            let cr_name = HSTRING::from("Content-Range");
+                                            if resp_headers.GetHeader(&cr_name, &mut cr_raw).is_ok() {
+                                                content_range = take_pwstr(cr_raw);
+                                            }
                                         }
 
-                                        if let Some(kind) = classify_network_media_stream(&uri, &content_type) {
-                                            let mut referer = String::new();
-                                            let mut cookie = String::new();
-                                            if let Ok(req_headers) = req.Headers() {
-                                                let mut ref_raw = PWSTR::null();
-                                                let ref_name = HSTRING::from("Referer");
-                                                if req_headers.GetHeader(&ref_name, &mut ref_raw).is_ok() {
-                                                    referer = take_pwstr(ref_raw);
-                                                }
-                                                let mut ck_raw = PWSTR::null();
-                                                let ck_name = HSTRING::from("Cookie");
-                                                if req_headers.GetHeader(&ck_name, &mut ck_raw).is_ok() {
-                                                    cookie = take_pwstr(ck_raw);
+                                        let mut referer = String::new();
+                                        let mut cookie = String::new();
+                                        if let Ok(req_headers) = req.Headers() {
+                                            let mut ref_raw = PWSTR::null();
+                                            let ref_name = HSTRING::from("Referer");
+                                            if req_headers.GetHeader(&ref_name, &mut ref_raw).is_ok() {
+                                                referer = take_pwstr(ref_raw);
+                                            }
+                                            if referer.is_empty() {
+                                                let mut orig_raw = PWSTR::null();
+                                                let orig_name = HSTRING::from("Origin");
+                                                if req_headers.GetHeader(&orig_name, &mut orig_raw).is_ok() {
+                                                    referer = take_pwstr(orig_raw);
                                                 }
                                             }
+                                            let mut ck_raw = PWSTR::null();
+                                            let ck_name = HSTRING::from("Cookie");
+                                            if req_headers.GetHeader(&ck_name, &mut ck_raw).is_ok() {
+                                                cookie = take_pwstr(ck_raw);
+                                            }
+                                        }
+                                        if referer.is_empty() {
+                                            if let Some(t_url) = tm_net.tab_url(&tab_id_net) {
+                                                if is_valid_http_url(&t_url) {
+                                                    referer = t_url;
+                                                }
+                                            }
+                                        }
 
+                                        let classified = classify_network_media_stream(&uri, &content_type)
+                                            .or_else(|| classify_ranged_octet_video(&uri, &content_type, &content_range));
+                                        if let Some(kind) = classified {
                                             let page_title = tm_net
                                                 .tab_title(&tab_id_net)
                                                 .unwrap_or_default();
-
+                                            eprintln!("[sniffer] detected {} (header/url) -> {}", kind, uri);
                                             tm_net.record_stream(
                                                 &app_net,
                                                 DetectedStream {
@@ -600,6 +646,48 @@ impl TabManager {
                                                     page_title: truncate_chars(&page_title, MAX_TITLE_CHARS),
                                                 },
                                             );
+                                        } else if should_sniff_response_body(&uri, &content_type, content_length) {
+                                            // Inspect first 256 bytes of disguised/extensionless responses for #EXTM3U or <MPD
+                                            let app_b = app_net.clone();
+                                            let tm_b = tm_net.clone();
+                                            let tab_b = tab_id_net.clone();
+                                            let uri_b = uri;
+                                            let ref_b = referer;
+                                            let ck_b = cookie;
+                                            let content_handler = WebResourceResponseViewGetContentCompletedHandler::create(
+                                                Box::new(move |res, stream| {
+                                                    if res.is_ok() {
+                                                        if let Some(stream) = stream {
+                                                            let mut buf = [0u8; 256];
+                                                            let mut read_bytes = 0u32;
+                                                            let hr = stream.Read(
+                                                                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                                                                buf.len() as u32,
+                                                                Some(&mut read_bytes),
+                                                            );
+                                                            if hr.is_ok() && read_bytes > 0 {
+                                                                if let Some(kind) = sniff_manifest_magic(&buf[..read_bytes as usize]) {
+                                                                    let page_title = tm_b.tab_title(&tab_b).unwrap_or_default();
+                                                                    eprintln!("[sniffer] detected {} (body magic) -> {}", kind, uri_b);
+                                                                    tm_b.record_stream(
+                                                                        &app_b,
+                                                                        DetectedStream {
+                                                                            tab_id: tab_b.clone(),
+                                                                            url: uri_b.clone(),
+                                                                            kind,
+                                                                            referer: ref_b.clone(),
+                                                                            cookie: truncate_chars(&ck_b, MAX_COOKIE_CHARS),
+                                                                            page_title: truncate_chars(&page_title, MAX_TITLE_CHARS),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Ok(())
+                                                }),
+                                            );
+                                            let _ = resp.GetContent(&content_handler);
                                         }
                                     }
                                 }
@@ -1131,6 +1219,9 @@ pub fn classify_network_media_stream(raw_url: &str, content_type: &str) -> Optio
     if ct == "video/webm" {
         return Some("webm".to_string());
     }
+    if ct.starts_with("video/") && ct != "video/mp2t" {
+        return Some("mp4".to_string());
+    }
 
     // 2. URL extension / query fallback (some CDNs serve .m3u8/.mpd as text/plain or octet-stream)
     if path_only.ends_with(".m3u8")
@@ -1151,6 +1242,130 @@ pub fn classify_network_media_stream(raw_url: &str, content_type: &str) -> Optio
         return Some("webm".to_string());
     }
 
+    None
+}
+
+/// Detects progressive video streams disguised as `application/octet-stream` using `206 Partial Content`
+/// with a `Content-Range` total size >= 2 MB (e.g. `bytes 0-1048575/524288000`).
+pub fn classify_ranged_octet_video(raw_url: &str, content_type: &str, content_range: &str) -> Option<String> {
+    if !is_valid_http_url(raw_url) || content_range.is_empty() {
+        return None;
+    }
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct != "application/octet-stream" && ct != "binary/octet-stream" && !ct.is_empty() {
+        return None;
+    }
+    let total_bytes = content_range
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.trim().parse::<u64>().ok())?;
+    if total_bytes >= 2 * 1024 * 1024 {
+        return Some("mp4".to_string());
+    }
+    None
+}
+
+/// Returns true when a response is small and plausibly a disguised HLS/DASH manifest
+/// (e.g. `.txt`, `.png`, extensionless, `text/plain`, `application/octet-stream`, or disguised `text/html`)
+/// whose first bytes should be inspected for `#EXTM3U` or `<MPD`.
+pub fn should_sniff_response_body(raw_url: &str, content_type: &str, content_length: u64) -> bool {
+    if !is_valid_http_url(raw_url) || content_length > 1_048_576 {
+        return false;
+    }
+    let lower_url = raw_url.to_ascii_lowercase();
+    let path_only = lower_url
+        .split('?')
+        .next()
+        .unwrap_or(&lower_url)
+        .split('#')
+        .next()
+        .unwrap_or(&lower_url);
+
+    const NEVER_SNIFF_EXTS: &[&str] = &[
+        ".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".otf", ".svg", ".ico",
+        ".ts", ".m4s", ".vtt", ".srt", ".webp", ".gif", ".json",
+    ];
+    if NEVER_SNIFF_EXTS.iter().any(|ext| path_only.ends_with(ext)) {
+        return false;
+    }
+
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if ct.starts_with("text/css")
+        || ct.starts_with("application/javascript")
+        || ct.starts_with("text/javascript")
+        || ct.starts_with("application/json")
+        || ct.starts_with("font/")
+        || ct.starts_with("audio/")
+        || ct == "video/mp2t"
+    {
+        return false;
+    }
+
+    // Disguised playlists commonly use text/plain, octet-stream, xml, or empty Content-Type
+    if ct.is_empty()
+        || ct == "text/plain"
+        || ct == "application/octet-stream"
+        || ct == "binary/octet-stream"
+        || ct == "application/xml"
+        || ct == "text/xml"
+    {
+        return true;
+    }
+
+    // Some Cloudflare/proxy CDNs serve #EXTM3U playlists with Content-Type: text/html
+    if ct == "text/html"
+        && content_length <= 262_144
+        && !path_only.ends_with(".html")
+        && !path_only.ends_with(".htm")
+    {
+        return true;
+    }
+
+    // Some streaming sites even disguise #EXTM3U as image/png or image/jpeg under player/CDN paths
+    if ct.starts_with("image/")
+        && (lower_url.contains("hls")
+            || lower_url.contains("m3u")
+            || lower_url.contains("master")
+            || lower_url.contains("playlist")
+            || lower_url.contains("stream")
+            || lower_url.contains("index")
+            || lower_url.contains("manifest")
+            || lower_url.contains("video")
+            || lower_url.contains("play")
+            || lower_url.contains("vod")
+            || lower_url.contains("embed")
+            || lower_url.contains("cdn")
+            || lower_url.contains("edge")
+            || lower_url.contains("chunk")
+            || lower_url.contains("media"))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Inspects the leading bytes of an HTTP response body to detect HLS (`#EXTM3U`) or DASH (`<MPD`).
+pub fn sniff_manifest_magic(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("#EXTM3U") {
+        return Some("m3u8".to_string());
+    }
+    if trimmed.starts_with("<MPD") || (trimmed.starts_with("<?xml") && trimmed.contains("<MPD")) {
+        return Some("mpd".to_string());
+    }
     None
 }
 
@@ -1438,6 +1653,32 @@ mod tests {
             classify_network_media_stream("https://edge.cdn.example/poster.jpg", "image/jpeg"),
             None
         );
+
+        // Disguised #EXTM3U / <MPD body sniffing
+        assert!(should_sniff_response_body(
+            "https://cdn.player.example/hls/master.txt?k=1",
+            "text/plain",
+            4096
+        ));
+        assert!(should_sniff_response_body(
+            "https://cdn.player.example/hls/playlist.png",
+            "image/png",
+            2048
+        ));
+        assert!(!should_sniff_response_body(
+            "https://cdn.player.example/app.js",
+            "application/javascript",
+            4096
+        ));
+        assert_eq!(
+            sniff_manifest_magic(b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1000000"),
+            Some("m3u8".to_string())
+        );
+        assert_eq!(
+            sniff_manifest_magic(b"<?xml version=\"1.0\"?><MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\">"),
+            Some("mpd".to_string())
+        );
+        assert_eq!(sniff_manifest_magic(b"<html><body>hello</body></html>"), None);
     }
 
     #[test]
@@ -1625,5 +1866,48 @@ mod tests {
         assert!(ok_res.get("redacted").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_extended_network_stream_sniffing_rules() {
+        assert_eq!(
+            classify_network_media_stream("https://cdn.example.com/v/123", "video/quicktime"),
+            Some("mp4".to_string())
+        );
+        assert_eq!(
+            classify_network_media_stream("https://cdn.example.com/seg.ts", "video/mp2t"),
+            None
+        );
+        assert_eq!(
+            classify_ranged_octet_video(
+                "https://cdn.example.com/raw/stream",
+                "application/octet-stream",
+                "bytes 0-1048575/524288000"
+            ),
+            Some("mp4".to_string())
+        );
+        assert_eq!(
+            classify_ranged_octet_video(
+                "https://cdn.example.com/raw/tiny",
+                "application/octet-stream",
+                "bytes 0-1023/4096"
+            ),
+            None
+        );
+        assert!(should_sniff_response_body(
+            "https://cdn.example.com/v2/manifest987",
+            "text/html; charset=utf-8",
+            4096
+        ));
+        assert!(!should_sniff_response_body(
+            "https://example.com/index.html",
+            "text/html; charset=utf-8",
+            4096
+        ));
+        assert!(should_sniff_response_body(
+            "https://edge.example.com/play/a8f92c.png",
+            "image/png",
+            2048
+        ));
     }
 }

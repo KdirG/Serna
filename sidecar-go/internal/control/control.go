@@ -68,6 +68,7 @@ func NewHandler(addr string, apiToken string, srv *proxy.Server) http.Handler {
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Serna-Token, Authorization")
+				w.Header().Set("Access-Control-Allow-Private-Network", "true")
 			}
 
 			if r.Method == http.MethodOptions {

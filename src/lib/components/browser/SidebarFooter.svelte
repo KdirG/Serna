@@ -37,12 +37,12 @@
   }: Props = $props();
 </script>
 
-<div class="border-t border-zinc-700 bg-zinc-950/90 text-[11px] text-zinc-300 shrink-0">
+<div class="border-t border-white/10 bg-zinc-950/45 text-[11px] text-zinc-300 shrink-0">
   <button
     type="button"
     onclick={() => (techDetailsOpen = !techDetailsOpen)}
     aria-expanded={techDetailsOpen}
-    class="w-full px-3.5 h-9 flex items-center justify-between gap-2 hover:bg-zinc-800/70 transition-colors cursor-pointer"
+    class="w-full px-3.5 h-9 flex items-center justify-between gap-2 hover:bg-white/[0.06] transition-colors cursor-pointer"
   >
     <span class="inline-flex items-center gap-2 min-w-0">
       <span

@@ -70,7 +70,7 @@
 <ScrollArea class="flex-1 min-h-0">
   <div class="p-3.5 space-y-3">
     <!-- Bookmarks Section -->
-    <section class="p-3 rounded-xl bg-zinc-950/90 border border-zinc-700 space-y-2">
+    <section class="p-3 rounded-xl bg-white/[0.04] border border-white/10 space-y-2">
       <div class="flex items-center justify-between gap-2">
         <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
           <Star class="size-3.5 text-amber-400 fill-amber-400" aria-hidden="true" />
@@ -107,7 +107,7 @@
       {/if}
     </section>
 
-    <section class="p-3 rounded-xl bg-zinc-950/90 border border-zinc-700 space-y-2.5">
+    <section class="p-3 rounded-xl bg-white/[0.04] border border-white/10 space-y-2.5">
       <div class="flex items-center justify-between gap-2">
         <div class="min-w-0">
           <h3 class="text-xs font-semibold text-zinc-100">{t.historyVaultTitle}</h3>

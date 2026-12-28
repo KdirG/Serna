@@ -1,0 +1,247 @@
+name: Build Minimal FFmpeg (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: 'FFmpeg source version to compile'
+        required: true
+        default: '7.1.1'
+      publish_release:
+        description: 'Publish binary & SHA-256 checksums as a GitHub Release'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Cross-compile Minimal FFmpeg (Win64 Static)
+    runs-on: ubuntu-latest
+    env:
+      FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.1' }}
+      LAME_VERSION: '3.100'
+      ZLIB_VERSION: '1.3.1'
+      PREFIX: /tmp/win64-prefix
+      HOST: x86_64-w64-mingw32
+    steps:
+      - name: Install MinGW-w64 cross-compilation toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 \
+            nasm \
+            pkg-config \
+            make \
+            autoconf \
+            automake \
+            libtool \
+            curl \
+            xz-utils \
+            ca-certificates
+
+      - name: Build static zlib (Win64)
+        run: |
+          mkdir -p /tmp/src "$PREFIX/include" "$PREFIX/lib/pkgconfig"
+          cd /tmp/src
+          curl -fsSL "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.xz" -o zlib.tar.xz
+          tar -xf zlib.tar.xz
+          cd "zlib-${ZLIB_VERSION}"
+          make -f win32/Makefile.gcc PREFIX="${HOST}-" libz.a -j"$(nproc)"
+          cp libz.a "$PREFIX/lib/"
+          cp zlib.h zconf.h "$PREFIX/include/"
+          cat > "$PREFIX/lib/pkgconfig/zlib.pc" <<EOF
+          prefix=${PREFIX}
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+          Name: zlib
+          Description: zlib compression library
+          Version: ${ZLIB_VERSION}
+          Libs: -L\${libdir} -lz
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: Build static libmp3lame (Win64)
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://downloads.sourceforge.net/project/lame/lame/${LAME_VERSION}/lame-${LAME_VERSION}.tar.gz" -o lame.tar.gz
+          tar -xf lame.tar.gz
+          cd "lame-${LAME_VERSION}"
+          ./configure \
+            --host="${HOST}" \
+            --prefix="${PREFIX}" \
+            --enable-static \
+            --disable-shared \
+            --disable-frontend \
+            --disable-decoder \
+            --disable-gtktest \
+            CFLAGS="-O2"
+          make -j"$(nproc)"
+          make install
+
+      - name: Download & configure minimal FFmpeg
+        run: |
+          cd /tmp/src
+          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          cd "ffmpeg-${FFMPEG_VERSION}"
+
+          export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+
+          ./configure \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --cross-prefix="${HOST}-" \
+            --pkg-config=pkg-config \
+            --pkg-config-flags="--static" \
+            --prefix="${PREFIX}" \
+            --extra-cflags="-I${PREFIX}/include -O2" \
+            --extra-ldflags="-L${PREFIX}/lib -static -static-libgcc -static-libstdc++" \
+            --enable-static \
+            --disable-shared \
+            --enable-small \
+            --disable-everything \
+            --disable-doc \
+            --disable-debug \
+            --disable-ffplay \
+            --disable-ffprobe \
+            --disable-autodetect \
+            --enable-ffmpeg \
+            --enable-zlib \
+            --enable-schannel \
+            --enable-libmp3lame \
+            --enable-network \
+            --enable-protocol=file,pipe,http,https,tcp,tls,crypto,hls,concat,data,subfile \
+            --enable-demuxer=mov,matroska,hls,mpegts,mpegps,mp3,aac,ogg,flac,wav,flv,live_flv,avi,ac3,eac3,webvtt,srt,ass,concat,image2,mjpeg \
+            --enable-muxer=mp4,mov,matroska,webm,mp3,ipod,adts,mpegts,ogg,opus,flac,wav,webvtt,srt,null \
+            --enable-decoder=aac,aac_latm,mp3,mp3float,opus,vorbis,flac,ac3,eac3,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,webvtt,subrip,srt,ass,movtext \
+            --enable-encoder=libmp3lame,aac,pcm_s16le,movtext,webvtt,srt,subrip \
+            --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3 \
+            --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,vp9_superframe,vp9_raw_reorder,av1_metadata,av1_frame_merge,av1_frame_split,chomp,remove_extra,null \
+            --enable-filter=aresample,aformat,anull,abuffer,abuffersink,volume,channelsplit,channelmap,pan
+
+      - name: Compile & strip ffmpeg.exe
+        run: |
+          cd "/tmp/src/ffmpeg-${FFMPEG_VERSION}"
+          make -j"$(nproc)"
+          "${HOST}-strip" --strip-all ffmpeg.exe
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          cp ffmpeg.exe "${GITHUB_WORKSPACE}/dist/ffmpeg-x86_64-pc-windows-msvc.exe"
+          ls -lh "${GITHUB_WORKSPACE}/dist/ffmpeg-x86_64-pc-windows-msvc.exe"
+
+      - name: Upload built binary to test job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-minimal-raw
+          path: dist/ffmpeg-x86_64-pc-windows-msvc.exe
+          retention-days: 7
+
+  verify-and-release:
+    name: Smoke Test on Windows & Package
+    needs: build
+    runs-on: windows-latest
+    env:
+      FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.1' }}
+    steps:
+      - name: Download built binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-minimal-raw
+          path: dist
+
+      - name: Verify binary size, capabilities & smoke tests
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "dist\ffmpeg-x86_64-pc-windows-msvc.exe"
+          $sizeMB = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          Write-Host "Minimal ffmpeg.exe size: $sizeMB MB" -ForegroundColor Cyan
+
+          & $exe -version
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed" }
+
+          # Verify essential streaming & audio capabilities
+          $bsfs = (& $exe -hide_banner -bsfs) -join "`n"
+          foreach ($req in @("aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb")) {
+            if ($bsfs -notmatch $req) { throw "Missing required BSF: $req" }
+          }
+
+          $protos = (& $exe -hide_banner -protocols) -join "`n"
+          foreach ($req in @("https", "crypto", "hls", "file")) {
+            if ($protos -notmatch $req) { throw "Missing required protocol: $req" }
+          }
+
+          $encoders = (& $exe -hide_banner -encoders) -join "`n"
+          if ($encoders -notmatch "libmp3lame") { throw "Missing required encoder: libmp3lame" }
+
+          $demuxers = (& $exe -hide_banner -demuxers) -join "`n"
+          foreach ($req in @("hls", "mpegts", "mov", "matroska")) {
+            if ($demuxers -notmatch $req) { throw "Missing required demuxer: $req" }
+          }
+
+          # Generate a short silent WAV using PowerShell and transcode to MP3 to test libmp3lame end-to-end
+          $wavPath = Join-Path $env:TEMP "test-silence.wav"
+          $mp3Path = Join-Path $env:TEMP "test-out.mp3"
+          $sampleRate = 44100
+          $numSamples = $sampleRate # 1 second
+          $dataSize = $numSamples * 2
+          $ms = New-Object System.IO.MemoryStream
+          $bw = New-Object System.IO.BinaryWriter($ms)
+          $bw.Write([Text.Encoding]::ASCII.GetBytes("RIFF"))
+          $bw.Write([int](36 + $dataSize))
+          $bw.Write([Text.Encoding]::ASCII.GetBytes("WAVE"))
+          $bw.Write([Text.Encoding]::ASCII.GetBytes("fmt "))
+          $bw.Write([int]16)
+          $bw.Write([int16]1) # PCM
+          $bw.Write([int16]1) # Mono
+          $bw.Write([int]$sampleRate)
+          $bw.Write([int]($sampleRate * 2))
+          $bw.Write([int16]2)
+          $bw.Write([int16]16)
+          $bw.Write([Text.Encoding]::ASCII.GetBytes("data"))
+          $bw.Write([int]$dataSize)
+          $bw.Write((New-Object byte[] $dataSize))
+          $bw.Flush()
+          [System.IO.File]::WriteAllBytes($wavPath, $ms.ToArray())
+          $bw.Dispose(); $ms.Dispose()
+
+          & $exe -y -hide_banner -loglevel error -i $wavPath -c:a libmp3lame -q:a 2 $mp3Path
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path $mp3Path) -or (Get-Item $mp3Path).Length -lt 1000) {
+            throw "End-to-end MP3 encoding smoke test failed"
+          }
+          Write-Host "All Windows smoke tests passed! Final size: $sizeMB MB" -ForegroundColor Green
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD "dist\ffmpeg-x86_64-pc-windows-msvc.exe"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ffmpeg-x86_64-pc-windows-msvc.exe" | Out-File -FilePath "dist\checksums.sha256" -Encoding ascii
+          Get-Content "dist\checksums.sha256"
+
+      - name: Upload verified release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: serna-ffmpeg-minimal-win64
+          path: |
+            dist/ffmpeg-x86_64-pc-windows-msvc.exe
+            dist/checksums.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ffmpeg-minimal-v${{ env.FFMPEG_VERSION }}
+          name: Serna Minimal FFmpeg v${{ env.FFMPEG_VERSION }} (Windows x64)
+          body: |
+            Static minimal FFmpeg `${{ env.FFMPEG_VERSION }}` build for **Serna Browser** (Windows x64).
+
+            - Built with `--disable-everything --enable-small` + Windows native `schannel` TLS + static `libmp3lame` + `zlib`
+            - Supports HLS (`.m3u8` / `.ts` / AES-128 `crypto`), MP4/MKV/WebM/FLV/AVI remuxing (`H.264`, `HEVC`, `VP9`, `AV1`, `AAC`, `AC3`, `EAC3`, `Opus`, `Vorbis`, `FLAC`), bitstream filters (`aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`), and MP3 audio extraction.
+            - Verified with `checksums.sha256` and Windows smoke tests.
+          files: |
+            dist/ffmpeg-x86_64-pc-windows-msvc.exe
+            dist/checksums.sha256

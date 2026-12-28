@@ -227,12 +227,34 @@ impl DownloadManager {
     }
 
     pub fn enqueue(&self, app: &AppHandle, req: DownloadJobRequest) -> Result<String, String> {
-        let validated_url = validate_download_url(&req.url)?;
-        let validated_referer = req
+        let mut validated_url = validate_download_url(&req.url)?;
+        let mut validated_referer = req
             .referer
             .as_deref()
             .and_then(|r| validate_download_url(r).ok());
-        let sanitized_cookie = req.cookie.as_deref().and_then(sanitize_header_value);
+        let mut sanitized_cookie = req.cookie.as_deref().and_then(sanitize_header_value);
+        let mut used_sniffed_directly = false;
+
+        // For non-native streaming pages (e.g. embedded HLS/MP4 players), prefer an already-captured
+        // stream from the active tab immediately instead of wasting a failing yt-dlp [generic] attempt.
+        if !is_direct_media_url(&validated_url) && !is_native_yt_dlp_host(&validated_url) {
+            if let Some(stream) = app
+                .try_state::<TabManager>()
+                .and_then(|tm| tm.latest_stream_for_active_tab())
+                .filter(|s| s.url != validated_url)
+            {
+                if let Ok(stream_url) = validate_download_url(&stream.url) {
+                    validated_url = stream_url;
+                    if validated_referer.is_none() && !stream.referer.is_empty() {
+                        validated_referer = validate_download_url(&stream.referer).ok();
+                    }
+                    if sanitized_cookie.is_none() && !stream.cookie.is_empty() {
+                        sanitized_cookie = sanitize_header_value(&stream.cookie);
+                    }
+                    used_sniffed_directly = true;
+                }
+            }
+        }
 
         let id = format!("dl-{}", Uuid::new_v4().simple());
         let fmt = if req.format.eq_ignore_ascii_case("mp3") {
@@ -275,7 +297,7 @@ impl DownloadManager {
                     child: None,
                     control_signal: None,
                     started_at: SystemTime::now(),
-                    tried_stream_fallback: false,
+                    tried_stream_fallback: used_sniffed_directly,
                 },
             );
             guard.queue.push_back(id.clone());
@@ -331,6 +353,7 @@ impl DownloadManager {
             }
 
             entry.control_signal = None;
+            entry.tried_stream_fallback = false;
             entry.meta.status = "queued".to_string();
             entry.meta.message = "Re-queued to resume...".to_string();
             let meta = entry.meta.clone();
@@ -648,17 +671,13 @@ impl DownloadManager {
                                             Some(entry.meta.clone())
                                         } else {
                                             entry.meta.status = "error".to_string();
-                                            entry.meta.message = if !last_error.is_empty() {
-                                                last_error.clone()
-                                            } else {
-                                                "No video extracted for this page URL — play the video and use Sniffed Videos".to_string()
-                                            };
+                                            entry.meta.message = format_yt_dlp_error(&last_error);
                                             Some(entry.meta.clone())
                                         }
                                     } else {
                                         entry.meta.status = "error".to_string();
                                         entry.meta.message = if !last_error.is_empty() {
-                                            last_error.clone()
+                                            format_yt_dlp_error(&last_error)
                                         } else {
                                             "Download finished but output file is missing or 0 bytes".to_string()
                                         };
@@ -747,6 +766,61 @@ fn kill_process_tree(child: CommandChild) {
     let _ = child.kill();
 }
 
+fn is_direct_media_url(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    let path = lower.split('?').next().unwrap_or(&lower);
+    path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+        || path.ends_with(".mp4")
+        || path.ends_with(".webm")
+        || lower.contains(".m3u8?")
+        || lower.contains(".mpd?")
+}
+
+fn is_native_yt_dlp_host(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    const NATIVE_HOSTS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "vimeo.com",
+        "tiktok.com",
+        "instagram.com",
+        "x.com",
+        "twitter.com",
+        "dailymotion.com",
+        "soundcloud.com",
+        "reddit.com",
+        "facebook.com",
+        "fb.watch",
+        "kick.com",
+        "bilibili.com",
+    ];
+    NATIVE_HOSTS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{}", d)))
+}
+
+fn format_yt_dlp_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "No video extracted for this page URL — play the video and use Detected Media".to_string();
+    }
+    if trimmed.contains("Socks5Error(4") || trimmed.contains("Host unreachable") {
+        return "Host unreachable via local proxy — if this site is ISP-blocked, enable DPI Shield (or play the video and download from Detected Media).".to_string();
+    }
+    if trimmed.contains("Unsupported URL:") {
+        return "Page URL is not directly supported by yt-dlp — start playing the video so Serna captures the stream under Detected Media.".to_string();
+    }
+    trimmed.to_string()
+}
+
 fn validate_download_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -795,6 +869,8 @@ fn build_yt_dlp_args(
         "--playlist-items".to_string(),
         "1".to_string(),
         "--windows-filenames".to_string(),
+        "--user-agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0".to_string(),
         "--proxy".to_string(),
         "socks5h://127.0.0.1:10808".to_string(),
     ];
@@ -807,6 +883,16 @@ fn build_yt_dlp_args(
     if let Some(r) = referer.and_then(|v| validate_download_url(v).ok()) {
         args.push("--add-header".to_string());
         args.push(format!("Referer:{}", r));
+        if let Ok(parsed_ref) = url::Url::parse(&r) {
+            if let Some(host) = parsed_ref.host_str() {
+                let origin = match parsed_ref.port() {
+                    Some(p) => format!("{}://{}:{}", parsed_ref.scheme(), host, p),
+                    None => format!("{}://{}", parsed_ref.scheme(), host),
+                };
+                args.push("--add-header".to_string());
+                args.push(format!("Origin:{}", origin));
+            }
+        }
     }
 
     if let Some(c) = cookie.and_then(sanitize_header_value) {
@@ -1141,5 +1227,14 @@ mod tests {
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], "https://example.com/video.m3u8");
         assert!(!args.iter().any(|a| a.contains('\r') || a.contains('\n')));
+    }
+
+    #[test]
+    fn test_native_host_detection_and_error_formatting() {
+        assert!(is_native_yt_dlp_host("https://www.youtube.com/watch?v=abc"));
+        assert!(is_native_yt_dlp_host("https://youtu.be/abc"));
+        assert!(!is_native_yt_dlp_host("https://www.setfilmizle.ltd/bolum/the-sopranos-5-sezon-4-bolum/"));
+        assert!(format_yt_dlp_error("Socks5Error(4, 'Host unreachable')").contains("DPI Shield"));
+        assert!(format_yt_dlp_error("ERROR: Unsupported URL: https://example.com").contains("Detected Media"));
     }
 }

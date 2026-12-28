@@ -87,18 +87,18 @@ func TestAdaptiveEscalation(t *testing.T) {
 		attempt++
 		u1, u2 := net.Pipe()
 		if attempt == 1 {
-			// Simulate ISP DPI immediately closing (RST/EOF) on ProfileAggressiveChunk
+			// Simulate ISP DPI immediately closing (RST/EOF) on ProfileSNISplit
 			go func() {
 				buf := make([]byte, 1024)
 				_, _ = u2.Read(buf)
 				_ = u2.Close()
 			}()
 		} else {
-			// Succeed on ProfileSNISplit (attempt 2): read both chunks before replying
+			// Succeed on ProfileTLSRecordSplit (attempt 2): read both TLS records before replying
 			go func() {
 				buf := make([]byte, 2048)
-				_, _ = u2.Read(buf)
-				_, _ = u2.Read(buf)
+				_, _ = u2.Read(buf) // record 1
+				_, _ = u2.Read(buf) // record 2
 				_, _ = u2.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 0x00})
 			}()
 		}

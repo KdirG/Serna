@@ -134,7 +134,7 @@
       </div>
     {/if}
 
-    <TabsList class="bg-zinc-950 border-zinc-700">
+    <TabsList class="bg-black/35 border-white/10">
       <TabsTrigger value="streams">
         <span>{t.detectedMediaLabel}</span>
         <Badge variant="secondary" class="px-1.5 py-0 text-[10px] tabular-nums">
@@ -157,7 +157,7 @@
   <TabsContent value="streams" class="flex-1 min-h-0 flex flex-col">
     <ScrollArea class="flex-1 min-h-0">
       <div class="px-3.5 pb-3.5 pt-1 space-y-3">
-        <section class="p-3 rounded-xl bg-zinc-950/90 border border-zinc-700 space-y-2">
+        <section class="p-3 rounded-xl bg-white/[0.04] border border-white/10 space-y-2">
           <div class="flex items-center justify-between">
             <h3 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
               {t.activePageLabel}
@@ -228,7 +228,7 @@
           {:else}
             <div class="space-y-2">
               {#each streams as stream (stream.url)}
-                <div class="p-2.5 rounded-xl bg-zinc-950/90 border border-zinc-700 space-y-2">
+                <div class="p-2.5 rounded-xl bg-white/[0.04] border border-white/10 space-y-2">
                   <div class="flex items-center gap-2">
                     <input
                       type="checkbox"
@@ -291,7 +291,7 @@
   <TabsContent value="downloads" class="flex-1 min-h-0 flex flex-col">
     <ScrollArea class="flex-1 min-h-0">
       <div class="px-3.5 pb-3.5 pt-1 space-y-3">
-        <section class="rounded-xl bg-zinc-950/90 border border-zinc-700 overflow-hidden">
+        <section class="rounded-xl bg-white/[0.04] border border-white/10 overflow-hidden">
           <button
             type="button"
             onclick={() => (mediaSettingsOpen = !mediaSettingsOpen)}
@@ -421,7 +421,7 @@
           {:else}
             <div class="space-y-2" aria-live="polite">
               {#each downloads as dl (dl.id)}
-                <div class="p-2.5 rounded-xl bg-zinc-950/90 border border-zinc-700 space-y-2">
+                <div class="p-2.5 rounded-xl bg-white/[0.04] border border-white/10 space-y-2">
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-xs font-medium text-zinc-100 truncate" title={dl.url}>
                       {dl.title || shortUrl(dl.url)}

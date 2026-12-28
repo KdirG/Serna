@@ -5,7 +5,7 @@
 <h1 align="center">Serna Browser</h1>
 
 <p align="center">
-  <strong>Uyarlanabilir DPI Kalkanı, Ağ Seviyesi Reklam Engelleyici, Hibrit Akış İndirici, Şifreli Tam Metin Geçmiş Kasası, Kullanıcı Betikleri ve Gömülü MCP Sunucusu ile gizlilik odaklı, yeniden başlatmasız masaüstü tarayıcı.</strong>
+  <strong>Hafif, yeniden başlatmasız Windows masaüstü tarayıcısı — Uyarlanabilir DPI Kalkanı, Ağ Seviyesi Reklam Engelleyici, Yerel Akış Yakalayıcı ve Medya İndirici, Tam Metin Geçmiş Arama, Kullanıcı Betikleri, Windows 11 Mica Arayüzü ve Gömülü MCP Sunucusu.</strong>
 </p>
 
 <p align="center">
@@ -24,37 +24,37 @@
 
 ## Genel Bakış
 
-**Serna Browser**; **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)** ve sürekli çalışan hafif bir **Go ağ & MCP servisi (`serna-daemon`)** üzerine kurulu, Chromium/Edge WebView2 tabanlı, gizlilik ve özgürlük odaklı bir masaüstü tarayıcıdır.
+**Serna Browser**; **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)** ve kompakt bir **Go ağ & MCP servisi (`serna-daemon`, ~7.5 MB)** üzerine kurulu, ultra hafif bir Windows masaüstü tarayıcısıdır.
 
-Harici VPN zahmetini, yeniden başlatma gerektiren proxy ayarlarını ve üçüncü parti video indiricileri ortadan kaldırır; uyarlanabilir DPI aşma, anlık açılıp kapanabilen ağ seviyesi reklam engelleyici, akış yakalayıcı/medya indirici, şifreli tam metin geçmiş kasası, kullanıcı betiği (userscript) motoru ve yerel Model Context Protocol (MCP) sunucusunu tek bir hafif Windows uygulamasında birleştirir.
+Uygulama paketine ayrı bir ~250 MB'lık Chromium motoru gömmek yerine Windows'un yerleşik **Edge WebView2 Runtime** altyapısını kullandığı için çok hafif kalır, hızlı açılır ve düşük RAM tüketir. Bu nedenle kendini bir gizlilik/anti-fingerprinting tarayıcısı olarak değil; **hafiflik, hız ve pratik güç kullanıcısı araçları** üzerine kurulu günlük bir yardımcı tarayıcı olarak konumlandırır: yeniden başlatmasız DPI aşma, anlık açılıp kapanabilen ağ seviyesi reklam engelleyici, çapraz kaynak (cross-origin) akış yakalayıcı & medya indirici, şifreli yerel tam metin geçmiş arama, kullanıcı betikleri, Windows 11 Mica/Acrylic yerel pencere dokusu ve gömülü MCP sunucusunu tek kabukta toplar.
 
 ## Temel Özellikler
 
-### 1. Yeniden Başlatmasız Uyarlanabilir DPI Kalkanı ve Çoklu DoH
-- **Sürekli çalışan yerel SOCKS5 proxy (`127.0.0.1:10808`)**: Tüm sekme WebView'ları açılışta tek sefer `--proxy-server="socks5://127.0.0.1:10808"` ve DNS sızıntısını önleyen `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` kuralıyla başlatılır. DPI ve AdBlock durumları token korumalı kontrol API'si (`127.0.0.1:10809`) üzerinden tarayıcıyı yeniden başlatmadan ve sekmeleri kaybetmeden anlık değiştirilir.
+### 1. Ultra Hafif Mimari ve Yerel Windows 11 Deneyimi
+- **Gömülü Motor Yükü Yok**: İşletim sistemindeki Edge WebView2 çalışma zamanını derlenmiş Rust çekirdeği ve ~7.5 MB'lık Go servisiyle birleştirir.
+- **Akıllı Otomatik Sekme Uyutma (`Zzz`) (`src-tauri/src/tabs.rs`)**: **5 dakikadan** uzun süre kullanılmayan sekmelerin WebView süreci otomatik kapatılarak RAM boşaltılır (ses/video oynatan veya yarım kalmış form içeren sekmeler otomatik korunur); tıklandığında anında uyanır.
+- **Windows 11 Mica / Acrylic Arayüzü**: Ek paket yükü (0 KB) olmadan yerel Windows 11 Mica / Acrylic buzlu cam üst çubuk ve yan panel dokusu.
+- **Yerel HTML5 Tam Ekran, Oturum Geri Yükleme ve Yer İmleri**: Tam ekran videolarda 80px üst çubuk ve 360px yan panel tamamen gizlenir; açık sekmeler açılışta (arka plandakiler uyku modunda) geri yüklenir; adres çubuğundan tek tıkla yer imi eklenir.
+
+### 2. Yeniden Başlatmasız Uyarlanabilir DPI Kalkanı ve Çoklu DoH
+- **Sürekli çalışan yerel SOCKS5 proxy (`127.0.0.1:10808`)**: Tüm sekme WebView'ları açılışta tek sefer `--proxy-server="socks5://127.0.0.1:10808"` ve `MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` kuralıyla başlatılır. DPI ve AdBlock durumları token korumalı kontrol API'si (`127.0.0.1:10809`) üzerinden tarayıcıyı yeniden başlatmadan ve sekmeleri kaybetmeden anlık değiştirilir.
 - **Varsayılan durum (DPI Kalkanı KAPALI)**: Açılışta **DPI Kalkanı varsayılan olarak kapalıdır**; bu durumda proxy sıfır gecikmeli pass-through modunda çalışır ve **DNS sorguları işletim sisteminin (sistem) DNS'i üzerinden** gider. **DPI Kalkanı AÇILDIĞINDA** DNS çözümü anında **Fail-Closed Çoklu DoH** moduna geçer ve uyarlanabilir TLS parçalama devreye girer.
 - **Uyarlanabilir TLS `ClientHello` Parçalama (`sidecar-go/internal/dpi`)**: Bağlantı RST/EOF/zaman aşımına uğradığında üç kullanıcı-alanı TCP parçalama stratejisi arasında (`aggressive-chunk`, `sni-split`, `small-sni-chunks`) otomatik geçiş yapar ve her alan adı için çalışan stratejiyi 30 dakika boyunca önbelleğe alır.
 - **Fail-Closed Çoklu DoH Çözümleyici (`sidecar-go/internal/doh`)**: DPI Kalkanı açıkken sistem DNS'ine hiç düşmeden yalnızca RFC 8484 IP-SAN uç noktalarıyla şifreli DNS çözümü yapar — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)**, **AdGuard (`94.140.14.14`)** ve **DNS.SB (`185.222.222.222`)** — gecikme/sağlık takibi ve otomatik yedekleme (failover) destekler.
 
-### 2. Anlık Açılıp Kapanabilen Ağ Seviyesi Reklam Engelleyici
-- **O(1) Alan Adı Engelleme (`sidecar-go/internal/adblock`)**: Reklam ve izleyici alan adlarını (ve alt alan adlarını) paket makineden çıkmadan SOCKS5 katmanında reddeder. Yerleşik listeye ek olarak StevenBlack / OISD listelerini arka planda asenkron günceller.
-- **Anlık Duraklatma**: Anti-adblock uyarısı veren sitelerde tek tıkla kapatıp işiniz bitince anında yeniden açabilirsiniz.
+### 3. Anlık Açılıp Kapanabilen Ağ Seviyesi Reklam Engelleyici ve Site İzin Listesi
+- **O(1) Alan Adı Engelleme (`sidecar-go/internal/adblock`)**: Reklam ve izleyici alan adlarını (ve alt alan adlarını) paket makineden çıkmadan SOCKS5 katmanında reddeder. Yerleşik listeye ek olarak StevenBlack hosts listesini arka planda asenkron günceller.
+- **Anlık Duraklatma ve Site Bazlı İzin**: Anti-adblock uyarısı veren sitelerde tek tıkla kapatabilir veya yalnızca ilgili siteyi izin listesine ekleyebilirsiniz (dahili YouTube Reklam Atlayıcı betiğiyle otomatik senkronize çalışır).
 
-### 3. Çoklu WebView Sekme Yönetimi ve Otomatik RAM Koruyucu
-- **Yerel Alt WebView'lar (`src-tauri/src/tabs.rs`)**: Windows WebView2 HWND katman kuralına tam uyumlu **80px üst çubuk** ve açılıp kapanabilen **360px sağ yan panel** (`set_bounds` ile dinamik yeniden boyutlandırma).
-- **Pop-up ve Kısayol Yakalama**: `target="_blank"` bağlantıları ve açılır pencereler yeni dahili sekme olarak açılır; web sayfalarının içinden `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `F5` ve `Ctrl+H` kısayolları tarayıcı kabuğuna iletilir.
-- **Otomatik Sekme Uyutma (`Zzz`)**: **5 dakikadan** uzun süre kullanılmayan sekmelerin WebView süreci otomatik kapatılarak RAM boşaltılır; URL, başlık ve favicon korunur, tıklandığında anında uyanır.
-
-### 4. Hibrit Medya İndirici ve Akış Yakalayıcı (Stream Sniffer)
-- **Canlı Akış Algılama (`src-tauri/src/scripts.rs`)**: Sekmelerdeki `fetch` ve `XMLHttpRequest` isteklerini izleyerek `.m3u8`, `.mpd`, `.mp4` ve `.webm` akışlarını `Referer` ve `Cookie` bilgileriyle birlikte yakalar.
+### 4. Yerel Ağ Akış Yakalayıcı (Stream Sniffer) ve Hibrit Medya İndirici
+- **WebView2 Ağ Katmanı Akış Yakalama (`src-tauri/src/tabs.rs`)**: `WebResourceResponseReceived` üzerinden çalışarak çapraz kaynak (cross-origin) iframe oynatıcılarını, uzantısız veya maskelenmiş HLS/DASH manifest'lerini (`#EXTM3U` / `<MPD` gövde kontrolü), `video/*` yanıtlarını ve parçalı `octet-stream` videolarını `Referer` ve `Cookie` başlıklarıyla birlikte yakalar (`scripts.rs` içindeki JS `fetch`/`XHR` kancalarıyla desteklenir).
 - **Dahili `yt-dlp` + `ffmpeg` Motoru (`src-tauri/src/downloader.rs`)**: Yakalanan akışları veya aktif sayfanın medyasını yerel SOCKS5 proxy üzerinden geçirerek MP4 veya MP3 olarak indirir.
-- **Kuyruk Yönetimi**: Kalite seçenekleri (`En İyi`, `1080p`, `720p`, `480p`, `360p`), aynı anda **en fazla 2 eşzamanlı indirme**, duraklat/devam ettir/iptal et/dosya sil ve özel indirme klasörü seçimi.
+- **Kalıcı Kuyruk Yönetimi**: Kalite seçenekleri (`En İyi`, `1080p`, `720p`, `480p`, `360p`), aynı anda **en fazla 2 eşzamanlı indirme**, duraklat/devam ettir/iptal et/dosya sil, uygulama kapanıp açıldığında korunan kuyruk ve özel indirme klasörü seçimi.
 
-### 5. Şifreli Yerel Tam Metin Geçmiş Kasası (İsteğe Bağlı)
-- **Varsayılan Olarak Kapalı (`src-tauri/src/history.rs`)**: Yalnızca kullanıcı etkinleştirdiğinde çalışır. Ziyaret edilen sayfaların metinlerini bellek içi **SQLite FTS5** veritabanında indeksler (en fazla 5.000 kayıt, 30 gün otomatik saklama süresi).
-- **Diskte Güçlü Şifreleme**: `SRNV` v1 formatında **AES-256-GCM** ve **Windows DPAPI** korumalı anahtarla şifrelenerek saklanır; her 2 dakikada bir ve çıkışta otomatik kaydedilir.
-- **Anında RAM Temizliği**: Kasa kilitlendiğinde bellek içi FTS5 indeksi anında sıfırlanır.
-- **Otomatik Hassas Site Hariç Tutma**: Türk ve küresel bankalar/fintekler, kamu ve sağlık portalları (`turkiye.gov.tr`, e-Devlet, e-Nabız, MHRS, GİB, SGK, UYAP), webmail, parola yöneticileri ve `/login`, `/auth`, `/oauth`, `/checkout`, `/payment`, `/2fa` gibi rotalar asla indekslenmez; ek olarak kendi hariç tutma listenizi oluşturabilirsiniz.
+### 5. Yerel Tam Metin Geçmiş Arama Kasası (İsteğe Bağlı, Diskte Şifreli)
+- **Varsayılan Olarak Kapalı (`src-tauri/src/history.rs`)**: Yalnızca kullanıcı etkinleştirdiğinde çalışır. Ziyaret edilen sayfaların metinlerini bellek içi **SQLite FTS5** veritabanında indeksler (en fazla 5.000 kayıt, 30 gün otomatik saklama süresi) ve çevrimdışı anlık kelime araması sunar.
+- **Diskte Şifreleme ve Anında RAM Temizliği**: `SRNV` v1 formatında **AES-256-GCM** ve **Windows DPAPI** korumalı anahtarla şifrelenerek saklanır; her 2 dakikada bir ve çıkışta otomatik kaydedilir. Kasa kilitlendiğinde bellek içi FTS5 indeksi anında sıfırlanır.
+- **Otomatik Hassas Site Hariç Tutma**: Türk ve küresel bankalar/fintekler, kamu ve sağlık portalları (`turkiye.gov.tr`, e-Devlet, e-Nabız, MHRS, GİB, SGK, UYAP), webmail, parola yöneticileri, yerel ağ IP'leri ve `/login`, `/auth`, `/oauth`, `/checkout`, `/payment`, `/2fa` gibi yol segmentleri otomatik hariç tutulur; ek olarak kendi hariç tutma listenizi oluşturabilirsiniz.
 
 ### 6. Yerel Kullanıcı Betiği (Userscripts) Motoru
 - **Hazır `~/.serna/scripts/` Klasörü (`src-tauri/src/userscripts.rs`)**: İlk açılışta **YouTube Ad Skipper** (AdBlock anahtarıyla senkronize) ve **DuckDuckGo Promo Cleaner** betikleri otomatik eklenir.

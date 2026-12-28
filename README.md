@@ -5,7 +5,7 @@
 <h1 align="center">Serna Browser</h1>
 
 <p align="center">
-  <strong>Privacy-first, zero-restart desktop browser with Adaptive DPI Shield, Network AdBlocker, Hybrid Stream Downloader, Encrypted Full-Text History Vault, Userscripts &amp; Embedded MCP Server.</strong>
+  <strong>Lightweight, zero-restart Windows desktop browser with Adaptive DPI Shield, Network AdBlocker, Native Stream Sniffer &amp; Downloader, Local Full-Text History Search, Userscripts, Windows 11 Mica UI &amp; Embedded MCP Server.</strong>
 </p>
 
 <p align="center">
@@ -24,40 +24,40 @@
 
 ## Overview
 
-**Serna Browser** is a lightweight Chromium/Edge WebView2 desktop browser built with **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)**, and an always-on **Go network & MCP sidecar (`serna-daemon`)**.
+**Serna Browser** is an ultra-lightweight Windows desktop browser built with **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)**, and a compact **Go network & MCP sidecar (`serna-daemon`, ~7.5 MB)**.
 
-It eliminates external VPN friction, restart-heavy proxy tweaks, and third-party media downloaders by bundling censorship/DPI circumvention, toggleable network-level adblocking, authenticated stream sniffing, an encrypted local full-text history vault, a userscript engine, and a local Model Context Protocol (MCP) server into a single native Windows shell.
+Because it uses Windows' built-in **Edge WebView2 Runtime** instead of bundling a separate ~250 MB Chromium engine, Serna stays small, fast to launch, and easy on RAM — making it a practical daily **power-user & utility browser** rather than a hardened anti-fingerprinting privacy browser. It brings together zero-restart DPI circumvention, toggleable network-level adblocking, native cross-origin stream sniffing & downloading, encrypted local full-text history search, userscripts, Windows 11 Mica/Acrylic native visuals, and an embedded Model Context Protocol (MCP) server in one cohesive shell.
 
 ## Key Features
 
-### 1. Zero-Restart Adaptive DPI Shield & Multi-DoH
+### 1. Ultra-Lightweight Footprint & Native Windows 11 Feel
+- **Zero Bundled Browser Engine Overhead**: Leverages the OS-native Edge WebView2 runtime paired with a compiled Rust shell and a ~7.5 MB Go sidecar.
+- **Smart Auto-Sleep (`Zzz`) RAM Saver (`src-tauri/src/tabs.rs`)**: Tabs inactive for **5+ minutes** automatically discard their WebView process to reclaim RAM (while automatically skipping tabs playing audio/video or with unsaved form input), preserving URL, title, and favicon and waking seamlessly on click.
+- **Windows 11 Mica / Acrylic Chrome**: Native translucent frosted glass (`transparent: true` + `mica`/`acrylic` window effects) with zero extra binary size.
+- **Native HTML5 Fullscreen, Session Restore & Bookmarks**: Fullscreen video cleanly hides the 80px top chrome and 360px sidebar; open tabs restore on launch (with background tabs sleeping); one-click bookmarking directly from the address bar.
+
+### 2. Zero-Restart Adaptive DPI Shield & Multi-DoH
 - **Always-on local SOCKS5 proxy (`127.0.0.1:10808`)**: Child WebViews initialize once with `--proxy-server="socks5://127.0.0.1:10808"` and host-resolver exclusion rules (`MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`), allowing instant atomic toggles via the token-authenticated control API (`127.0.0.1:10809`) without restarting the browser or losing open tabs.
 - **Default state (DPI Shield OFF)**: On startup, **DPI Shield is OFF by default** so outbound connections act as a zero-overhead pass-through using the **OS/system DNS**. Turning **DPI Shield ON** immediately switches DNS resolution to **Fail-Closed Multi-DoH** and enables adaptive TLS fragmentation.
 - **Adaptive TLS `ClientHello` Fragmentation (`sidecar-go/internal/dpi`)**: Automatically escalates across three user-space TCP fragmentation profiles (`aggressive-chunk`, `sni-split`, `small-sni-chunks`) on immediate RST/EOF/timeout and caches the working profile per host (30-minute TTL).
 - **Fail-Closed Multi-DoH Resolver (`sidecar-go/internal/doh`)**: When DPI Shield is ON, resolves DNS exclusively via RFC 8484 IP-SAN bootstrap endpoints with zero fallback to system DNS — **Cloudflare (`1.1.1.1`)**, **Google (`8.8.8.8`)**, **Quad9 (`9.9.9.9`)**, **AdGuard (`94.140.14.14`)**, and **DNS.SB (`185.222.222.222`)** — featuring latency/health tracking, cooldowns, and automatic failover.
 
-### 2. Toggleable Network-Level AdBlocker
-- **O(1) Domain Sinkhole (`sidecar-go/internal/adblock`)**: Rejects ad and tracker domains (and subdomains) inside the local SOCKS5 daemon before packets leave the machine, combining a built-in rule set with asynchronous external blocklist updates (StevenBlack / OISD).
-- **Instant Pause/Resume**: Toggle AdBlock off mid-session on anti-adblock sites and turn it right back on with zero restart.
+### 3. Toggleable Network-Level AdBlocker & Per-Site Allowlist
+- **O(1) Domain Sinkhole (`sidecar-go/internal/adblock`)**: Rejects ad and tracker domains (and subdomains) inside the local SOCKS5 daemon before packets leave the machine, combining a built-in rule set with asynchronous StevenBlack hosts updates.
+- **Instant Pause/Resume & Per-Site Allowlist**: Toggle AdBlock off mid-session on anti-adblock sites or whitelist individual domains with zero restart (automatically synced with the built-in YouTube Ad Skipper userscript).
 
-### 3. Multi-WebView Tabs & Automatic RAM Saver
-- **Native Child WebViews (`src-tauri/src/tabs.rs`)**: Strict **80px top browser chrome** and **360px collapsible right sidebar** that dynamically resizes active WebView bounds (`set_bounds`) to respect Windows WebView2 HWND airspace rules.
-- **Pop-up & Shortcut Interception**: `target="_blank"` links and pop-ups open cleanly as internal tabs. Page-level shortcuts (`Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `F5`, `Ctrl+H`) are forwarded from inside web pages to the shell.
-- **Auto-Sleep (`Zzz`) RAM Saver**: Tabs inactive for **5+ minutes** automatically close their WebView process to reclaim RAM while preserving URL, title, and favicon, waking seamlessly on click.
-
-### 4. Hybrid Media Downloader & Stream Sniffer
-- **Live Stream Capture (`src-tauri/src/scripts.rs`)**: Hooks `window.fetch` and `XMLHttpRequest` inside tabs to detect `.m3u8`, `.mpd`, `.mp4`, and `.webm` streams along with `Referer` and `Cookie` headers.
+### 4. Native Stream Sniffer & Hybrid Media Downloader
+- **Native WebView2 Network Sniffer (`src-tauri/src/tabs.rs`)**: Hooks `WebResourceResponseReceived` at the browser network layer — capturing cross-origin iframe players, extensionless HLS/DASH manifests (`#EXTM3U` / `<MPD` body-magic inspection), `video/*` responses, and ranged octet-stream videos alongside `Referer` and `Cookie` headers (complemented by JS `fetch`/`XHR` hooks in `scripts.rs`).
 - **Bundled `yt-dlp` + `ffmpeg` Engine (`src-tauri/src/downloader.rs`)**: Download either captured streams or the active page URL directly to MP4 or MP3, routed through the local SOCKS5 proxy so DPI-protected sites work seamlessly.
-- **Queue Management**: Quality presets (`Best`, `1080p`, `720p`, `480p`, `360p`), up to **2 concurrent downloads**, pause/resume/cancel/delete controls, and custom output folder selection.
+- **Persistent Queue Management**: Quality presets (`Best`, `1080p`, `720p`, `480p`, `360p`), up to **2 concurrent downloads**, pause/resume/cancel/delete controls, persisted queue across restarts, and custom output folder selection.
 
-### 5. Encrypted Local Full-Text History Vault (Opt-In)
-- **Privacy by Default (`src-tauri/src/history.rs`)**: Disabled by default. When enabled, indexes visited page text in an in-memory **SQLite FTS5** database (up to 5,000 records, 30-day automatic retention).
-- **Encrypted at Rest**: Serialized in `SRNV` v1 format and encrypted using **AES-256-GCM** with a key protected by **Windows DPAPI**, auto-flushing every 2 minutes and on exit.
-- **Instant RAM Wipe**: Locking the vault immediately wipes the in-memory FTS5 index until unlocked.
-- **Automatic Sensitive Site Exclusions**: Never indexes Turkish & global banking/fintech domains, government & health portals (`turkiye.gov.tr`, e-Devlet, e-Nabız, MHRS, GİB, SGK, UYAP), webmail, password managers, or sensitive URL routes (`/login`, `/auth`, `/oauth`, `/checkout`, `/payment`, `/2fa`), plus user-defined custom domain exclusions.
+### 5. Local Full-Text History Vault (Opt-In, Encrypted at Rest)
+- **Opt-In by Default (`src-tauri/src/history.rs`)**: Disabled by default. When enabled, indexes visited page text in an in-memory **SQLite FTS5** database (up to 5,000 records, 30-day automatic retention) for instant offline keyword search.
+- **Encrypted at Rest & Instant RAM Wipe**: Serialized in `SRNV` v1 format and encrypted using **AES-256-GCM** with a key protected by **Windows DPAPI**, auto-flushing every 2 minutes and on exit; locking the vault immediately clears the in-memory FTS5 index.
+- **Automatic Sensitive Site Exclusions**: Automatically skips Turkish & global banking/fintech domains, government & health portals (`turkiye.gov.tr`, e-Devlet, e-Nabız, MHRS, GİB, SGK, UYAP), webmail, password managers, local network IPs, and sensitive URL segments (`/login`, `/auth`, `/oauth`, `/checkout`, `/payment`, `/2fa`), plus user-defined domain exclusions.
 
 ### 6. Local Userscripts Engine
-- **Auto-Seeded `~/.serna/scripts/` (`src-tauri/src/userscripts.rs`)**: Ships with built-in **YouTube Ad Skipper** (automatically synced with the AdBlock toggle) and **DuckDuckGo Promo Cleaner**.
+- **Auto-Seeded `~/.serna/scripts/` (`src-tauri/src/userscripts.rs`)**: Ships with built-in **YouTube Ad Skipper** (synced via host flag with the AdBlock toggle) and **DuckDuckGo Promo Cleaner**.
 - **Extensible**: Drop any `.js` userscript with `@name`, `@match`, and `@run-at` metadata headers into `~/.serna/scripts/`.
 
 ### 7. Embedded MCP (Model Context Protocol) Server & Bilingual UI
