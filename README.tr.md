@@ -26,7 +26,7 @@
 
 **Serna Browser**; **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)** ve kompakt bir **Go ağ & MCP servisi (`serna-daemon`, ~7.5 MB)** üzerine kurulu, ultra hafif bir Windows masaüstü tarayıcısıdır.
 
-Uygulama paketine ayrı bir ~250 MB'lık Chromium motoru gömmek yerine Windows'un yerleşik **Edge WebView2 Runtime** altyapısını kullandığı için çok hafif kalır, hızlı açılır ve düşük RAM tüketir. Bu nedenle kendini bir gizlilik/anti-fingerprinting tarayıcısı olarak değil; **hafiflik, hız ve pratik güç kullanıcısı araçları** üzerine kurulu günlük bir yardımcı tarayıcı olarak konumlandırır: yeniden başlatmasız DPI aşma, anlık açılıp kapanabilen ağ seviyesi reklam engelleyici, çapraz kaynak (cross-origin) akış yakalayıcı & medya indirici, şifreli yerel tam metin geçmiş arama, kullanıcı betikleri, Windows 11 Mica/Acrylic yerel pencere dokusu ve gömülü MCP sunucusunu tek kabukta toplar.
+Uygulama paketine ayrı bir ~250 MB'lık Chromium motoru gömmek yerine Windows'un yerleşik **Edge WebView2 Runtime** altyapısını kullandığı için çok hafif kalır, hızlı açılır ve düşük RAM tüketir. Bu nedenle kendini  **hafiflik, hız ve pratik güç kullanıcısı araçları** üzerine kurulu günlük bir yardımcı tarayıcı olarak konumlandırır: yeniden başlatmasız DPI aşma, anlık açılıp kapanabilen ağ seviyesi reklam engelleyici, çapraz kaynak (cross-origin) akış yakalayıcı & medya indirici, şifreli yerel tam metin geçmiş arama, kullanıcı betikleri, Windows 11 Mica/Acrylic yerel pencere dokusu ve gömülü MCP sunucusunu tek kabukta toplar.
 
 ## Temel Özellikler
 
