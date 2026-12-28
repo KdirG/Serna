@@ -26,7 +26,7 @@
 
 **Serna Browser** is an ultra-lightweight Windows desktop browser built with **Tauri v2 (Rust)**, **SvelteKit 5 (TypeScript + Tailwind CSS v4)**, and a compact **Go network & MCP sidecar (`serna-daemon`, ~7.5 MB)**.
 
-Because it uses Windows' built-in **Edge WebView2 Runtime** instead of bundling a separate ~250 MB Chromium engine, Serna stays small, fast to launch, and easy on RAM — making it a practical daily **power-user & utility browser** rather than a hardened anti-fingerprinting privacy browser. It brings together zero-restart DPI circumvention, toggleable network-level adblocking, native cross-origin stream sniffing & downloading, encrypted local full-text history search, userscripts, Windows 11 Mica/Acrylic native visuals, and an embedded Model Context Protocol (MCP) server in one cohesive shell.
+Because it uses Windows' built-in **Edge WebView2 Runtime** instead of bundling a separate ~250 MB Chromium engine, Serna stays small, fast to launch, and easy on RAM — making it a practical daily **power-user & utility browser** . It brings together zero-restart DPI circumvention, toggleable network-level adblocking, native cross-origin stream sniffing & downloading, encrypted local full-text history search, userscripts, Windows 11 Mica/Acrylic native visuals, and an embedded Model Context Protocol (MCP) server in one cohesive shell.
 
 ## Key Features
 
