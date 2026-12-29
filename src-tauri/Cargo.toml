@@ -1,6 +1,6 @@
 [package]
 name = "serna-browser"
-version = "0.1.0"
+version = "0.1.1"
 description = "Serna Browser - Chromium/WebView2 Based, Zero-Restart DPI & AdBlock Shield, Stream Sniffer & MCP Browser"
 authors = ["Serna Browser Team"]
 edition = "2021"

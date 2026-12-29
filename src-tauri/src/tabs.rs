@@ -23,6 +23,100 @@ pub fn is_newtab_url(raw: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("about:blank") || t.eq_ignore_ascii_case(NEWTAB_URL)
 }
 
+const ALLOWED_EXTERNAL_SCHEMES: &[&str] = &["magnet", "mailto", "tel"];
+const MAX_EXTERNAL_URI_BYTES: usize = 32_768;
+
+/// Returns `true` when `raw` is a well-formed, control-character-free URI
+/// whose scheme is in the safe external protocol allowlist (`magnet`, `mailto`, `tel`).
+/// Dangerous or internal schemes (`javascript`, `data`, `file`, `vbscript`, `ms-msdt`, `blob`, `about`, etc.)
+/// are always rejected.
+pub fn is_allowed_external_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URI_BYTES {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    let scheme = parsed.scheme();
+    if !ALLOWED_EXTERNAL_SCHEMES.contains(&scheme) {
+        return false;
+    }
+    let rest = &trimmed[scheme.len()..];
+    rest.strip_prefix(':').is_some_and(|body| !body.trim().is_empty())
+}
+
+/// Safely hands an allowlisted external URI (such as `magnet:`, `mailto:`, `tel:`)
+/// to the operating system's default protocol handler without invoking a command shell
+/// (avoiding `cmd /C start` `&` truncation and command-injection risks).
+pub fn open_external_protocol(raw_url: &str) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    if !is_allowed_external_scheme(trimmed) {
+        return Err("Blocked disallowed or malformed external protocol URI".to_string());
+    }
+    open_external_protocol_os(trimmed)
+}
+
+#[cfg(target_os = "windows")]
+fn open_external_protocol_os(uri: &str) -> Result<(), String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to open external protocol via ShellExecuteW (code={})",
+            result
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_external_protocol_os(uri: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(uri)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open external protocol: {}", e))
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn open_external_protocol_os(uri: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(uri)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open external protocol: {}", e))
+}
+
 const PROXY_BROWSER_ARGS: &str =
     r#"--proxy-server="socks5://127.0.0.1:10808" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" --force-webrtc-ip-handling-policy=disable_non_proxied_udp"#;
 
@@ -464,8 +558,22 @@ impl TabManager {
             .initialization_script(&init_js)
             .on_new_window(move |new_url, features| {
                 let target = new_url.to_string();
-                let lower = target.to_lowercase();
-                if lower.starts_with("javascript:") || lower.is_empty() {
+                let lower = target.trim().to_ascii_lowercase();
+                if lower.is_empty()
+                    || lower.starts_with("javascript:")
+                    || lower.starts_with("data:")
+                    || lower.starts_with("file:")
+                    || lower.starts_with("vbscript:")
+                    || lower.starts_with("ms-msdt:")
+                {
+                    return NewWindowResponse::Deny;
+                }
+                if is_allowed_external_scheme(&target) {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(e) = open_external_protocol(&target) {
+                            eprintln!("[serna] failed to open external protocol: {}", e);
+                        }
+                    });
                     return NewWindowResponse::Deny;
                 }
                 // Preserve native WebView2 popup (and `window.opener`) for OAuth, payments, `about:blank`, and sized JS popups
@@ -712,6 +820,19 @@ impl TabManager {
 
     pub fn create_tab(&self, app: &AppHandle, raw_url: Option<String>) -> Result<TabInfo, String> {
         let raw_str = raw_url.unwrap_or_default();
+        if is_allowed_external_scheme(&raw_str) {
+            open_external_protocol(&raw_str)?;
+            let guard = self.inner.lock().unwrap();
+            if let Some(existing) = guard
+                .tabs
+                .iter()
+                .find(|t| t.info.active)
+                .or_else(|| guard.tabs.last())
+            {
+                return Ok(existing.info.clone());
+            }
+            return Err("Opened external protocol in default OS application".to_string());
+        }
         let is_blank_newtab = is_newtab_url(&raw_str);
         let tab_id = format!("tab-{}", Uuid::new_v4().simple());
 
@@ -903,6 +1024,10 @@ impl TabManager {
     }
 
     pub fn navigate_tab(&self, app: &AppHandle, tab_id: Option<String>, raw_url: &str) -> Result<(), String> {
+        if is_allowed_external_scheme(raw_url) {
+            return open_external_protocol(raw_url);
+        }
+
         let Some(target_id) = tab_id.or_else(|| self.active_tab_id()) else {
             self.create_tab(app, Some(raw_url.to_string()))?;
             return Ok(());
@@ -1909,5 +2034,49 @@ mod tests {
             "image/png",
             2048
         ));
+    }
+
+    #[test]
+    fn test_is_allowed_external_scheme_accepts_safe_protocols() {
+        assert!(is_allowed_external_scheme(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu&tr=udp://tracker.example.org:6969"
+        ));
+        assert!(is_allowed_external_scheme(
+            "  MAGNET:?xt=urn:btih:abcdef1234567890&tr=udp://tracker.example.org:6969  "
+        ));
+        assert!(is_allowed_external_scheme("mailto:user@example.com?subject=Hi"));
+        assert!(is_allowed_external_scheme("tel:+905551234567"));
+    }
+
+    #[test]
+    fn test_is_allowed_external_scheme_rejects_dangerous_and_malformed_uris() {
+        assert!(!is_allowed_external_scheme("javascript:alert(1)"));
+        assert!(!is_allowed_external_scheme("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_allowed_external_scheme("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_allowed_external_scheme("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_allowed_external_scheme("vbscript:msgbox(1)"));
+        assert!(!is_allowed_external_scheme("blob:https://example.com/1234"));
+        assert!(!is_allowed_external_scheme("about:blank"));
+        assert!(!is_allowed_external_scheme("https://example.com"));
+        assert!(!is_allowed_external_scheme("http://example.com"));
+        assert!(!is_allowed_external_scheme("serna://newtab"));
+        assert!(!is_allowed_external_scheme("example.com"));
+        assert!(!is_allowed_external_scheme("magnet:"));
+        assert!(!is_allowed_external_scheme(""));
+        assert!(!is_allowed_external_scheme("magnet:?xt=urn:btih:abc\r\n&tr=udp://x"));
+        assert!(!is_allowed_external_scheme("magnet:?xt=urn:btih:abc\0"));
+        assert!(open_external_protocol("javascript:alert(1)").is_err());
+        assert!(open_external_protocol("ms-msdt:/id PCWDiagnostic").is_err());
+    }
+
+    #[test]
+    fn test_normalize_url_preserves_domains_and_search_queries() {
+        assert_eq!(TabManager::normalize_url("example.com"), "https://example.com");
+        assert_eq!(
+            TabManager::normalize_url("https://example.com/path?a=1&b=2"),
+            "https://example.com/path?a=1&b=2"
+        );
+        let search = TabManager::normalize_url("rust programming");
+        assert!(search.starts_with("https://duckduckgo.com/?q=rust+programming"));
     }
 }
