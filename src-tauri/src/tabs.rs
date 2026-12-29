@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::history::HistoryVault;
 use crate::scripts::build_init_script;
 
-pub const TOP_CHROME_HEIGHT: f64 = 80.0;
+pub const TOP_CHROME_HEIGHT: f64 = 76.0;
 pub const RIGHT_SIDEBAR_WIDTH: f64 = 360.0;
 pub const IDLE_DISCARD_SECS: u64 = 300; // 5 minutes
 pub const NEWTAB_URL: &str = "serna://newtab";

@@ -24,6 +24,14 @@ struct ManagedDaemon {
     exiting: AtomicBool,
 }
 
+#[tauri::command]
+fn restart_daemon(managed: State<'_, Arc<ManagedDaemon>>) -> Result<(), String> {
+    if let Some(child) = managed.child.lock().unwrap().take() {
+        let _ = child.kill();
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 struct SingleInstanceGuard(usize);
 
@@ -358,6 +366,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_control_token,
             get_mcp_token,
+            restart_daemon,
             create_tab,
             switch_tab,
             close_tab,

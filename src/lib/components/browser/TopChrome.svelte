@@ -5,9 +5,10 @@
     RotateCw,
     Plus,
     X,
-    Shield,
-    ShieldOff,
-    Ban,
+    Minus,
+    Square,
+    Copy,
+    Search,
     History,
     Lock,
     Download,
@@ -26,6 +27,8 @@
     locale: Locale;
     tabs: TabInfo[];
     activeTab: TabInfo | null;
+    isStartPage: boolean;
+    isMaximized: boolean;
     urlInput: string;
     urlFocused: boolean;
     urlInputEl: HTMLInputElement | null;
@@ -57,6 +60,9 @@
     onDpiSwitchChange: (nextChecked: boolean) => void;
     onAdblockSwitchChange: (nextChecked: boolean) => void;
     onToggleSidebar: (panel: 'media' | 'history') => void;
+    onMinimize: () => void;
+    onToggleMaximize: () => void;
+    onCloseWindow: () => void;
   }
 
   let {
@@ -64,6 +70,8 @@
     locale,
     tabs,
     activeTab,
+    isStartPage,
+    isMaximized,
     urlInput = $bindable(),
     urlFocused = $bindable(),
     urlInputEl = $bindable(),
@@ -94,19 +102,34 @@
     onRetryDaemon,
     onDpiSwitchChange,
     onAdblockSwitchChange,
-    onToggleSidebar
+    onToggleSidebar,
+    onMinimize,
+    onToggleMaximize,
+    onCloseWindow
   }: Props = $props();
+
+  let dockClass = $derived(
+    isStartPage
+      ? 'bg-zinc-950/60 border border-white/[0.14]'
+      : 'bg-white/[0.05] border border-white/[0.09]'
+  );
+
+  let mediaBadgeCount = $derived(streamsCount + activeDownloadCount);
 </script>
 
-<!-- Strict 80px Top Browser Chrome (36px Tab Row + 44px Control Row, ZERO floating popovers/dropdowns) -->
-<header class="w-full h-[80px] bg-transparent border-b border-white/10 flex flex-col select-none">
-  <!-- Row 1 (36px): Tab Strip + TR/EN Toggle -->
-  <div class="h-[36px] flex items-center gap-2 px-2 bg-zinc-950/30 border-b border-white/[0.07]">
-    <!-- Scrollable Tablist -->
+<!-- Serna Aura Chrome: Strict 76px Frameless Frosted Top Bar -->
+<header
+  class="w-full h-[76px] flex flex-col select-none transition-colors duration-200 {isStartPage
+    ? 'bg-zinc-950/72 backdrop-blur-xl border-b border-white/[0.11]'
+    : 'bg-[#0b0d12] border-b border-white/[0.08]'}"
+>
+  <!-- Row 1 (34px): Crisp Glass Tabs + Drag Region + Native-feel Window Controls -->
+  <div data-tauri-drag-region class="h-[34px] flex items-center pl-2.5 pr-0">
     <div
       role="tablist"
       aria-label={t.tabListLabel}
-      class="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar pr-1"
+      data-tauri-drag-region
+      class="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar pr-2 h-full"
     >
       {#each tabs as tab, idx (tab.id)}
         <div
@@ -117,12 +140,18 @@
           title={tab.title || tab.url}
           onclick={() => onSwitchTab(tab.id)}
           onkeydown={(e) => onTabKeydown(e, idx)}
-          class="group relative flex items-center gap-1.5 h-[26px] max-w-[215px] min-w-[120px] pl-2.5 pr-1.5 rounded-lg text-xs cursor-pointer transition-all duration-150 border shrink-0 {tab.active
-            ? 'bg-white/[0.13] text-zinc-50 border-white/[0.16] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]'
-            : 'bg-transparent text-zinc-400 border-transparent hover:bg-white/[0.06] hover:text-zinc-100'}"
+          class="group relative flex items-center gap-1.5 h-[26px] max-w-[205px] min-w-[120px] pl-2.5 pr-1.5 rounded-lg text-xs cursor-pointer transition-all duration-150 border shrink-0 {tab.active
+            ? isStartPage
+              ? 'bg-white/[0.14] text-white border-white/[0.2] shadow-[0_2px_10px_-2px_rgba(0,0,0,0.45)]'
+              : 'bg-white/[0.11] text-white border-white/[0.14]'
+            : isStartPage
+              ? 'bg-white/[0.04] text-zinc-200/90 border-transparent hover:bg-white/[0.1] hover:text-white'
+              : 'bg-transparent text-zinc-300/80 border-transparent hover:bg-white/[0.08] hover:text-white'}"
         >
           {#if tab.favicon}
             <img src={tab.favicon} alt="" width="14" height="14" class="w-3.5 h-3.5 rounded-xs shrink-0" />
+          {:else if tab.url === 'serna://newtab'}
+            <img src="/serna-icon.png" alt="" width="14" height="14" class="w-3.5 h-3.5 rounded-xs shrink-0" />
           {:else}
             <Globe class="size-3.5 {tab.active ? 'text-sky-300' : 'text-zinc-400'} shrink-0" aria-hidden="true" />
           {/if}
@@ -142,12 +171,19 @@
             aria-label={`${t.closeTab}: ${tab.title || tab.url}`}
             onmousedown={(e) => e.stopPropagation()}
             onclick={(e) => onCloseTab(e, tab.id)}
-            class="size-5 rounded-md text-zinc-400 hover:text-zinc-50 hover:bg-white/15 transition-opacity {tab.active
+            class="size-5 rounded-md text-zinc-400 hover:text-white hover:bg-white/15 transition-opacity {tab.active
               ? 'opacity-80 hover:opacity-100'
               : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'}"
           >
             <X class="size-3" aria-hidden="true" />
           </Button>
+
+          {#if tab.active}
+            <span
+              class="pointer-events-none absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-gradient-to-r from-transparent via-sky-400 to-transparent"
+              aria-hidden="true"
+            ></span>
+          {/if}
         </div>
       {/each}
 
@@ -157,18 +193,26 @@
         onclick={onCreateTab}
         title={t.newTab}
         aria-label={t.newTab}
-        class="size-6 rounded-full text-zinc-300 hover:text-zinc-50 hover:bg-white/10 shrink-0"
+        class="size-[26px] rounded-lg shrink-0 text-zinc-200/80 hover:bg-white/12 hover:text-white transition-colors"
       >
         <Plus class="size-3.5" aria-hidden="true" />
       </Button>
+
+      <!-- Draggable empty titlebar area -->
+      <div
+        data-tauri-drag-region
+        ondblclick={onToggleMaximize}
+        class="flex-1 min-w-[40px] h-full"
+        aria-hidden="true"
+      ></div>
     </div>
 
-    <!-- Inline Tab Error Pill (rendered inside 80px top chrome so WebView2 HWND never covers it) -->
+    <!-- Inline Tab Error Pill -->
     {#if tabError}
       <div
         role="alert"
         title={tabError}
-        class="flex items-center gap-1.5 h-6 max-w-[240px] px-2.5 rounded-full bg-rose-500/20 border border-rose-400/50 text-[11px] text-rose-100 shrink-0"
+        class="flex items-center gap-1.5 h-6 max-w-[230px] px-2.5 mr-2 rounded-md bg-rose-500/25 border border-rose-400/50 text-[11px] text-rose-100 shrink-0"
       >
         <span class="truncate">{tabError}</span>
         <button
@@ -182,21 +226,44 @@
       </div>
     {/if}
 
-    <!-- Bilingual TR / EN Switcher -->
-    <Button
-      variant="ghost"
-      size="sm"
-      onclick={onToggleLocale}
-      title={t.languageSwitchLabel}
-      aria-label={t.languageSwitchLabel}
-      class="h-6 px-2.5 rounded-full text-[10px] font-semibold tracking-wider bg-white/[0.05] border border-white/10 text-zinc-200 hover:bg-white/12 hover:text-white"
-    >
-      {locale === 'tr' ? 'TR' : 'EN'}
-    </Button>
+    <!-- Clean Native-Style Windows 11 Window Controls (flush top-right, no bubble border) -->
+    <div class="flex items-center h-full shrink-0">
+      <button
+        type="button"
+        onclick={onMinimize}
+        title="Minimize"
+        aria-label="Minimize"
+        class="w-11 h-full inline-flex items-center justify-center text-zinc-200/85 hover:bg-white/12 hover:text-white transition-colors cursor-pointer"
+      >
+        <Minus class="size-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        onclick={onToggleMaximize}
+        title={isMaximized ? 'Restore' : 'Maximize'}
+        aria-label={isMaximized ? 'Restore' : 'Maximize'}
+        class="w-11 h-full inline-flex items-center justify-center text-zinc-200/85 hover:bg-white/12 hover:text-white transition-colors cursor-pointer"
+      >
+        {#if isMaximized}
+          <Copy class="size-3" aria-hidden="true" />
+        {:else}
+          <Square class="size-3" aria-hidden="true" />
+        {/if}
+      </button>
+      <button
+        type="button"
+        onclick={onCloseWindow}
+        title="Close"
+        aria-label="Close"
+        class="w-11 h-full inline-flex items-center justify-center text-zinc-200/85 hover:bg-[#e81123] hover:text-white transition-colors cursor-pointer"
+      >
+        <X class="size-3.5" aria-hidden="true" />
+      </button>
+    </div>
   </div>
 
-  <!-- Row 2 (44px): Nav Buttons + Pill Omnibox + Tactile Shield Pills + Sidebar Triggers -->
-  <div class="h-[44px] flex items-center gap-2 px-2.5 bg-zinc-900/45">
+  <!-- Row 2 (42px): Balanced Full-Width Toolbar (Nav | Fluid Glass Omnibox | Unified Shield + Tools Dock) -->
+  <div class="h-[42px] px-2.5 flex items-center gap-2">
     <!-- Navigation Controls -->
     <div class="flex items-center gap-0.5 shrink-0">
       <Button
@@ -206,7 +273,7 @@
         disabled={!activeTab}
         title={t.back}
         aria-label={t.back}
-        class="size-7 rounded-full text-zinc-300 hover:bg-white/10 hover:text-zinc-50"
+        class="size-7 rounded-lg text-zinc-200/85 hover:bg-white/12 hover:text-white"
       >
         <ArrowLeft class="size-4" aria-hidden="true" />
       </Button>
@@ -217,7 +284,7 @@
         disabled={!activeTab}
         title={t.forward}
         aria-label={t.forward}
-        class="size-7 rounded-full text-zinc-300 hover:bg-white/10 hover:text-zinc-50"
+        class="size-7 rounded-lg text-zinc-200/85 hover:bg-white/12 hover:text-white"
       >
         <ArrowRight class="size-4" aria-hidden="true" />
       </Button>
@@ -228,23 +295,19 @@
         disabled={!activeTab}
         title={t.reload}
         aria-label={t.reload}
-        class="size-7 rounded-full text-zinc-300 hover:bg-white/10 hover:text-zinc-50"
+        class="size-7 rounded-lg text-zinc-200/85 hover:bg-white/12 hover:text-white"
       >
         <RotateCw class="size-3.5" aria-hidden="true" />
       </Button>
     </div>
 
-    <!-- Centered Pill URL / Search Omnibox -->
-    <form onsubmit={onNavigate} class="flex-1 min-w-[130px]">
+    <!-- Fluid Glass Omnibox (no awkward side gaps) -->
+    <form onsubmit={onNavigate} class="flex-1 min-w-[160px]">
       <div class="relative flex items-center">
-        <span
-          role="status"
-          aria-label={daemonConnected ? t.proxyOnline : t.proxyOffline}
-          title={daemonConnected ? t.proxyOnline : t.proxyOffline}
-          class="pointer-events-none absolute left-3 size-2 rounded-full transition-colors {daemonConnected
-            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-            : 'bg-rose-400'}"
-        ></span>
+        <Search
+          class="pointer-events-none absolute left-3 z-10 size-3.5 {isStartPage ? 'text-sky-300/85' : 'text-zinc-400'}"
+          aria-hidden="true"
+        />
         <Input
           bind:ref={urlInputEl}
           type="text"
@@ -253,9 +316,18 @@
           onblur={() => (urlFocused = false)}
           aria-label={t.addressBarLabel}
           placeholder={t.addressBarPlaceholder}
-          class="h-8 rounded-full bg-black/35 border-white/[0.11] pl-7.5 {!daemonConnected ? 'pr-36' : 'pr-9'} text-xs text-zinc-100 placeholder:text-zinc-400 hover:bg-black/45 focus-visible:bg-black/55 focus-visible:border-sky-400/75 focus-visible:ring-sky-400/25 transition-colors"
+          class="h-8 rounded-lg pl-9 {!daemonConnected ? 'pr-32' : 'pr-16'} text-xs text-zinc-100 placeholder:text-zinc-300/70 transition-colors {isStartPage
+            ? 'bg-zinc-950/50 border-white/[0.13] hover:bg-zinc-950/60 focus-visible:bg-zinc-950/75 focus-visible:border-sky-400/75 focus-visible:ring-sky-400/25'
+            : 'bg-white/[0.06] border-white/[0.09] hover:bg-white/[0.09] focus-visible:bg-black/55 focus-visible:border-sky-400/75 focus-visible:ring-sky-400/25'}"
         />
-        <div class="absolute right-1.5 flex items-center gap-1">
+        <div class="absolute right-1.5 z-10 flex items-center gap-1">
+          {#if !urlFocused && !urlInput && daemonConnected}
+            <kbd
+              class="pointer-events-none hidden sm:inline-flex items-center px-1.5 h-5 rounded-md bg-white/[0.08] text-[10px] font-mono text-zinc-300/75 mr-0.5"
+            >
+              Ctrl+L
+            </kbd>
+          {/if}
           {#if activeTab?.url && activeTab.url !== 'serna://newtab'}
             <Button
               variant="ghost"
@@ -263,9 +335,9 @@
               onclick={onToggleBookmark}
               title={isBookmarked ? 'Remove Bookmark' : 'Bookmark Page'}
               aria-label={isBookmarked ? 'Remove Bookmark' : 'Bookmark Page'}
-              class="size-6 rounded-full {isBookmarked
+              class="size-6 rounded-md {isBookmarked
                 ? 'text-amber-400 hover:text-amber-300 hover:bg-amber-400/15'
-                : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/10'}"
+                : 'text-zinc-300 hover:text-white hover:bg-white/12'}"
             >
               <Star class="size-3.5 {isBookmarked ? 'fill-amber-400' : ''}" aria-hidden="true" />
             </Button>
@@ -277,7 +349,7 @@
               onclick={onRetryDaemon}
               disabled={daemonChecking}
               title={t.proxyOffline}
-              class="h-6 px-2.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-400/50 hover:bg-rose-500/35 shrink-0"
+              class="h-6 px-2.5 rounded-md text-[10px] font-semibold bg-rose-500/30 text-rose-100 border border-rose-400/50 hover:bg-rose-500/45 shrink-0"
             >
               {daemonChecking ? t.stateUpdating : t.retryConnection}
             </Button>
@@ -286,99 +358,104 @@
       </div>
     </form>
 
-    <!-- Compact Tactile Shield Pill Toggles -->
+    <!-- Right Controls: Segmented Shield Dock + Compact Icon Tools -->
     <div class="flex items-center gap-1.5 shrink-0">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={daemonConnected && dpiEnabled}
-        aria-label={t.dpiLabel}
-        title={daemonConnected ? t.dpiTitle : t.daemonOfflineBanner}
-        disabled={togglingDpi || !daemonConnected}
-        onclick={() => onDpiSwitchChange(!dpiEnabled)}
-        class="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full text-[11px] font-medium border transition-all duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed {daemonConnected && dpiEnabled
-          ? 'bg-emerald-500/18 border-emerald-400/45 text-emerald-100 hover:bg-emerald-500/25 shadow-[inset_0_1px_0_rgba(167,243,208,0.18)]'
-          : 'bg-white/[0.04] border-white/[0.1] text-zinc-300 hover:bg-white/[0.09] hover:text-zinc-100'}"
-      >
-        <span
-          class="size-1.5 rounded-full transition-colors {daemonConnected && dpiEnabled
-            ? 'bg-emerald-400'
-            : 'bg-zinc-500'}"
-          aria-hidden="true"
-        ></span>
-        {#if daemonConnected && dpiEnabled}
-          <Shield class="size-3.5 text-emerald-300" aria-hidden="true" />
-        {:else}
-          <ShieldOff class="size-3.5 text-zinc-400" aria-hidden="true" />
-        {/if}
-        <span>DPI</span>
-      </button>
+      <div class="h-8 p-0.5 rounded-lg inline-flex items-center gap-0.5 {dockClass}">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={daemonConnected && dpiEnabled}
+          aria-label={t.dpiLabel}
+          title={daemonConnected ? t.dpiTitle : t.daemonOfflineBanner}
+          disabled={togglingDpi || !daemonConnected}
+          onclick={() => onDpiSwitchChange(!dpiEnabled)}
+          class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-[11px] font-medium border transition-all duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed {daemonConnected && dpiEnabled
+            ? 'bg-emerald-500/24 border-emerald-400/40 text-emerald-100 hover:bg-emerald-500/32'
+            : 'bg-transparent border-transparent text-zinc-300 hover:bg-white/10 hover:text-white'}"
+        >
+          <span
+            class="size-1.5 rounded-full transition-colors {daemonConnected && dpiEnabled
+              ? 'bg-emerald-400'
+              : 'bg-zinc-500'}"
+            aria-hidden="true"
+          ></span>
+          <span>DPI</span>
+        </button>
 
-      <button
-        type="button"
-        role="switch"
-        aria-checked={daemonConnected && adblockEnabled}
-        aria-label={t.adblockLabel}
-        title={daemonConnected ? t.adblockTitle : t.daemonOfflineBanner}
-        disabled={togglingAdblock || !daemonConnected}
-        onclick={() => onAdblockSwitchChange(!adblockEnabled)}
-        class="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-full text-[11px] font-medium border transition-all duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed {daemonConnected && adblockEnabled
-          ? 'bg-sky-500/18 border-sky-400/45 text-sky-100 hover:bg-sky-500/25 shadow-[inset_0_1px_0_rgba(186,230,253,0.18)]'
-          : 'bg-white/[0.04] border-white/[0.1] text-zinc-300 hover:bg-white/[0.09] hover:text-zinc-100'}"
-      >
-        <span
-          class="size-1.5 rounded-full transition-colors {daemonConnected && adblockEnabled
-            ? 'bg-sky-400'
-            : 'bg-zinc-500'}"
-          aria-hidden="true"
-        ></span>
-        <Ban class="size-3.5 {daemonConnected && adblockEnabled ? 'text-sky-300' : 'text-zinc-400'}" aria-hidden="true" />
-        <span>{t.adblockLabel}</span>
-      </button>
-    </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={daemonConnected && adblockEnabled}
+          aria-label={t.adblockLabel}
+          title={daemonConnected ? t.adblockTitle : t.daemonOfflineBanner}
+          disabled={togglingAdblock || !daemonConnected}
+          onclick={() => onAdblockSwitchChange(!adblockEnabled)}
+          class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-[11px] font-medium border transition-all duration-150 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed {daemonConnected && adblockEnabled
+            ? 'bg-sky-500/24 border-sky-400/40 text-sky-100 hover:bg-sky-500/32'
+            : 'bg-transparent border-transparent text-zinc-300 hover:bg-white/10 hover:text-white'}"
+        >
+          <span
+            class="size-1.5 rounded-full transition-colors {daemonConnected && adblockEnabled
+              ? 'bg-sky-400'
+              : 'bg-zinc-500'}"
+            aria-hidden="true"
+          ></span>
+          <span>{t.adblockLabel}</span>
+        </button>
+      </div>
 
-    <div class="w-px h-4 bg-white/12 shrink-0" aria-hidden="true"></div>
+      <div class="h-8 px-1 rounded-lg inline-flex items-center gap-0.5 {dockClass}">
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={() => onToggleSidebar('history')}
+          aria-expanded={sidebarOpen && sidebarPanel === 'history'}
+          aria-controls="serna-sidebar"
+          title={t.historyBtnTitle}
+          aria-label={t.historyBtn}
+          class="size-6 rounded-md transition-colors {sidebarOpen && sidebarPanel === 'history'
+            ? 'bg-sky-400/25 text-sky-100 hover:bg-sky-400/35'
+            : 'text-zinc-200 hover:bg-white/15 hover:text-white'}"
+        >
+          {#if historyStatus.locked}
+            <Lock class="size-3.5" aria-hidden="true" />
+          {:else}
+            <History class="size-3.5" aria-hidden="true" />
+          {/if}
+        </Button>
 
-    <!-- Sidebar Drawer Triggers -->
-    <div class="flex items-center gap-1 shrink-0">
-      <Button
-        variant="ghost"
-        size="sm"
-        onclick={() => onToggleSidebar('history')}
-        aria-expanded={sidebarOpen && sidebarPanel === 'history'}
-        aria-controls="serna-sidebar"
-        title={t.historyBtnTitle}
-        class="h-8 px-2.5 rounded-full gap-1.5 border transition-colors {sidebarOpen && sidebarPanel === 'history'
-          ? 'bg-sky-400/15 text-sky-100 border-sky-400/45 hover:bg-sky-400/20'
-          : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1] hover:text-white'}"
-      >
-        {#if historyStatus.locked}
-          <Lock class="size-3.5" aria-hidden="true" />
-        {:else}
-          <History class="size-3.5" aria-hidden="true" />
-        {/if}
-        <span class="hidden min-[900px]:inline">{t.historyBtn}</span>
-      </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={() => onToggleSidebar('media')}
+          aria-expanded={sidebarOpen && sidebarPanel === 'media'}
+          aria-controls="serna-sidebar"
+          title={t.mediaBtnTitle}
+          aria-label={t.mediaBtn}
+          class="relative size-6 rounded-md transition-colors {sidebarOpen && sidebarPanel === 'media'
+            ? 'bg-sky-400/25 text-sky-100 hover:bg-sky-400/35'
+            : 'text-zinc-200 hover:bg-white/15 hover:text-white'}"
+        >
+          <Download class="size-3.5" aria-hidden="true" />
+          {#if mediaBadgeCount > 0}
+            <span
+              class="absolute -top-0.5 -right-0.5 min-w-[14px] h-3.5 px-1 rounded-full bg-sky-400 text-sky-950 text-[9px] font-bold inline-flex items-center justify-center tabular-nums leading-none"
+            >
+              {mediaBadgeCount}
+            </span>
+          {/if}
+        </Button>
 
-      <Button
-        variant="ghost"
-        size="sm"
-        onclick={() => onToggleSidebar('media')}
-        aria-expanded={sidebarOpen && sidebarPanel === 'media'}
-        aria-controls="serna-sidebar"
-        title={t.mediaBtnTitle}
-        class="h-8 px-2.5 rounded-full gap-1.5 border transition-colors {sidebarOpen && sidebarPanel === 'media'
-          ? 'bg-sky-400/15 text-sky-100 border-sky-400/45 hover:bg-sky-400/20'
-          : 'border-white/[0.1] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.1] hover:text-white'}"
-      >
-        <Download class="size-3.5" aria-hidden="true" />
-        <span>{t.mediaBtn}</span>
-        {#if streamsCount > 0 || activeDownloadCount > 0}
-          <Badge variant="electric" class="px-1.5 py-0 rounded-full text-[10px] tabular-nums">
-            {streamsCount + activeDownloadCount}
-          </Badge>
-        {/if}
-      </Button>
+        <button
+          type="button"
+          onclick={onToggleLocale}
+          title={t.languageSwitchLabel}
+          aria-label={t.languageSwitchLabel}
+          class="h-6 px-1.5 rounded-md text-[10px] font-semibold tracking-wider text-zinc-200 hover:bg-white/15 hover:text-white transition-colors cursor-pointer"
+        >
+          {locale === 'tr' ? 'TR' : 'EN'}
+        </button>
+      </div>
     </div>
   </div>
 </header>

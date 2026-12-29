@@ -107,6 +107,61 @@ const DEFAULT_DDG_SCRIPT: &str = r#"// ==UserScript==
 })();
 "#;
 
+const DEFAULT_GOOGLE_SCRIPT: &str = r#"// ==UserScript==
+// @name         Google Chrome Promo Blocker
+// @match        *://*.google.com/*
+// @match        *://google.com/*
+// @match        *://*.google.com.tr/*
+// @match        *://google.com.tr/*
+// @run-at       document-start
+// ==/UserScript==
+
+(function() {
+  function injectGoogleCss() {
+    if (document.getElementById("__serna_google_clean")) return;
+    const st = document.createElement("style");
+    st.id = "__serna_google_clean";
+    st.textContent = [
+      'iframe[name="callout"],',
+      'iframe[src*="ogs.google.com/widget/callout"],',
+      'iframe[src*="/widget/callout"],',
+      'div:has(> iframe[name="callout"]),',
+      'div:has(> iframe[src*="widget/callout"]),',
+      'div[role="dialog"]:has(iframe[name="callout"]),',
+      'div[role="dialog"]:has(a[href*="google.com/chrome"]),',
+      'div[role="dialog"]:has(a[href*="/chrome/"]),',
+      'mobile-promo, #promos, .gb_Wd { display: none !important; visibility: hidden !important; pointer-events: none !important; }'
+    ].join(" ");
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function removeCalloutNodes() {
+    try {
+      document.querySelectorAll('iframe[name="callout"], iframe[src*="widget/callout"]').forEach((iframe) => {
+        const container = iframe.closest('div[role="dialog"], div[jsname], div[style*="position: fixed"], div[style*="position: absolute"]') || iframe.parentElement;
+        if (container && container !== document.body && container !== document.documentElement) {
+          container.remove();
+        } else {
+          iframe.remove();
+        }
+      });
+    } catch (_) {}
+  }
+
+  injectGoogleCss();
+  window.addEventListener("DOMContentLoaded", () => {
+    injectGoogleCss();
+    removeCalloutNodes();
+  });
+
+  const observer = new MutationObserver(() => {
+    injectGoogleCss();
+    removeCalloutNodes();
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+})();
+"#;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserscriptMeta {
     pub filename: String,
@@ -153,7 +208,7 @@ pub fn ensure_default_scripts() {
 
     let marker = dir.join(".seeded");
     let marker_ver = std::fs::read_to_string(&marker).unwrap_or_default();
-    if marker_ver.trim() == "v2" {
+    if marker_ver.trim() == "v3" {
         return;
     }
 
@@ -166,7 +221,12 @@ pub fn ensure_default_scripts() {
         let _ = std::fs::write(&ddg_path, DEFAULT_DDG_SCRIPT);
     }
 
-    let _ = std::fs::write(&marker, b"v2\n");
+    let google_path = dir.join("google-clean.user.js");
+    if !google_path.exists() {
+        let _ = std::fs::write(&google_path, DEFAULT_GOOGLE_SCRIPT);
+    }
+
+    let _ = std::fs::write(&marker, b"v3\n");
 }
 
 /// Detects unmodified legacy default YouTube Ad Skipper scripts so existing installs

@@ -169,11 +169,11 @@ const tr: Messages = {
   mediaPanelTitle: 'Medya İndirici',
   mediaPanelSubtitle: 'Yakalanan akışlar ve indirme kuyruğu',
 
-  emptyHeadline: 'Hafif, hızlı ve özgür gezinmeye hazır',
+  emptyHeadline: 'Serna',
   emptySubline: 'Yeni bir sekme açarak başlayabilir veya yukarıdan DPI Kalkanı ve AdBlock durumunu yönetebilirsin.',
   emptyNewTabCta: 'Yeni Sekme Aç (Ctrl+T)',
-  emptyShieldSummaryOn: 'Yerel proxy servisi aktif',
-  emptyShieldSummaryOff: 'Yerel proxy servisi çevrimdışı',
+  emptyShieldSummaryOn: 'Proxy aktif',
+  emptyShieldSummaryOff: 'Proxy çalışmıyor, yeniden başlat',
 
   historyVaultTitle: 'Geçmiş İndeksleme',
   historyVaultSubtitle: 'Yalnızca cihazda şifreli saklanır',
@@ -291,11 +291,11 @@ const en: Messages = {
   mediaPanelTitle: 'Media Downloader',
   mediaPanelSubtitle: 'Detected streams and download queue',
 
-  emptyHeadline: 'Ready for fast, lightweight browsing',
+  emptyHeadline: 'Serna',
   emptySubline: 'Open a new tab to start browsing, or toggle DPI Shield and AdBlock in the toolbar above.',
   emptyNewTabCta: 'Open New Tab (Ctrl+T)',
-  emptyShieldSummaryOn: 'Local proxy daemon active',
-  emptyShieldSummaryOff: 'Local proxy daemon offline',
+  emptyShieldSummaryOn: 'Proxy active',
+  emptyShieldSummaryOff: 'Proxy offline, restart',
 
   historyVaultTitle: 'History Indexing',
   historyVaultSubtitle: 'Encrypted locally on this device',

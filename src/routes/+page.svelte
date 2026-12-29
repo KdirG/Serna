@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { X, History, Download, CircleAlert } from '@lucide/svelte';
   import { Button } from '$lib/components/ui/button';
   import {
@@ -42,6 +43,7 @@
   let urlInputEl = $state<HTMLInputElement | null>(null);
   let sidebarOpen = $state(false);
   let isFullscreen = $state(false);
+  let isMaximized = $state(false);
   let sidebarPanel = $state<'media' | 'history'>('media');
   let mediaSubTab = $state<'streams' | 'downloads'>('streams');
 
@@ -90,6 +92,7 @@
   let liveAnnouncement = $state('');
 
   let activeTab = $derived(tabs.find((tab) => tab.active) ?? null);
+  let isStartPage = $derived(!activeTab || activeTab.url === 'serna://newtab');
   let isActiveTabBookmarked = $derived(
     !!activeTab?.url && bookmarks.some((b) => b.url === activeTab.url)
   );
@@ -133,6 +136,35 @@
 
   function announce(msg: string) {
     liveAnnouncement = msg;
+  }
+
+  async function minimizeWindow() {
+    if (!inTauri) return;
+    await getCurrentWindow().minimize().catch(() => {});
+  }
+
+  async function toggleMaximizeWindow() {
+    if (!inTauri) return;
+    try {
+      const win = getCurrentWindow();
+      await win.toggleMaximize();
+      isMaximized = await win.isMaximized();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function closeWindow() {
+    if (!inTauri) return;
+    await getCurrentWindow().close().catch(() => {});
+  }
+
+  function handleWindowResize() {
+    if (!inTauri) return;
+    void getCurrentWindow()
+      .isMaximized()
+      .then((m) => (isMaximized = m))
+      .catch(() => {});
   }
 
   function toggleLocale() {
@@ -202,6 +234,18 @@
       if (wasOnline || manual) announce(t.proxyOffline);
     } finally {
       if (manual) daemonChecking = false;
+    }
+  }
+
+  async function restartDaemon() {
+    if (daemonChecking) return;
+    daemonChecking = true;
+    try {
+      await safeInvoke('restart_daemon').catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await fetchDaemonStatus(true);
+    } finally {
+      daemonChecking = false;
     }
   }
 
@@ -922,8 +966,13 @@
     locale = detectInitialLocale();
     inTauri = isTauriRuntime();
     window.addEventListener('keydown', handleWindowKeydown);
+    window.addEventListener('resize', handleWindowResize);
 
     if (inTauri) {
+      void getCurrentWindow()
+        .isMaximized()
+        .then((m) => (isMaximized = m))
+        .catch(() => {});
       unlisteners.push(
         await listen<TabInfo[]>('tabs-updated', (event) => {
           tabs = event.payload;
@@ -988,6 +1037,7 @@
   onDestroy(() => {
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', handleWindowKeydown);
+      window.removeEventListener('resize', handleWindowResize);
     }
     if (statusTimer) clearInterval(statusTimer);
     if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
@@ -1003,14 +1053,16 @@
 <!-- Screen-reader live region for shield/daemon/copy announcements -->
 <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
 
-<!-- Main Shell: Strict 80px Translucent Top Chrome + Collapsible 360px Right Sidebar (Windows 11 Mica / Acrylic) -->
-<div class="relative w-screen h-screen bg-zinc-950/45 text-zinc-100 overflow-hidden">
+<!-- Main Shell: Strict 76px Frameless Aura Top Chrome + Collapsible 360px Right Sidebar -->
+<div class="relative w-screen h-screen text-zinc-100 overflow-hidden {isStartPage ? 'serna-start-glow' : 'bg-[#0b0d12]'}">
   {#if !isFullscreen}
     <TopChrome
       {t}
       {locale}
       {tabs}
       {activeTab}
+      {isStartPage}
+      {isMaximized}
       bind:urlInput
       bind:urlFocused
       bind:urlInputEl
@@ -1042,11 +1094,14 @@
       onDpiSwitchChange={handleDpiSwitchChange}
       onAdblockSwitchChange={handleAdblockSwitchChange}
       onToggleSidebar={(panel) => toggleSidebar(panel)}
+      onMinimize={minimizeWindow}
+      onToggleMaximize={toggleMaximizeWindow}
+      onCloseWindow={closeWindow}
     />
   {/if}
 
   <!-- Main Content Area (WebView2 native HWND renders on the left; Sidebar occupies exact 360px right) -->
-  <main class="relative w-full {isFullscreen ? 'h-screen' : 'h-[calc(100vh-80px)]'} bg-transparent">
+  <main class="relative w-full {isFullscreen ? 'h-screen' : 'h-[calc(100vh-76px)]'} bg-transparent">
     {#if tabError}
       <div
         role="alert"
@@ -1067,11 +1122,11 @@
     {/if}
     <!-- Serna Start / New Tab Screen (visible whenever active tab is serna://newtab or no WebView covers viewport) -->
     <div
-      class="serna-start-glow h-full flex items-center justify-center p-6"
+      class="relative h-full flex items-center justify-center p-6"
       style="margin-right: {sidebarOpen ? '360px' : '0px'};"
     >
-      <div class="serna-enter max-w-xl w-full text-center space-y-6">
-        <div class="space-y-3">
+      <div class="serna-enter max-w-xl w-full text-center space-y-5 -mt-24 sm:-mt-28">
+        <div class="space-y-2.5">
           <div class="relative inline-flex items-center justify-center">
             <img
               src="/serna-icon.png"
@@ -1081,30 +1136,25 @@
               class="w-[52px] h-[52px] rounded-2xl shadow-[0_12px_32px_-8px_rgba(56,189,248,0.45)] ring-1 ring-white/15"
             />
           </div>
-          <div class="space-y-1">
-            <h1 class="text-xl font-semibold tracking-[-0.02em] text-zinc-50">
-              {t.emptyHeadline}
-            </h1>
-            <p class="text-xs text-zinc-400 max-w-md mx-auto leading-relaxed">
-              {t.emptySubline}
-            </p>
-          </div>
+          <h1 class="text-2xl font-semibold tracking-[-0.02em] text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]">
+            {t.emptyHeadline}
+          </h1>
         </div>
 
         <form onsubmit={handleStartSearch} class="w-full max-w-lg mx-auto">
-          <div class="serna-search-beam">
-            <div class="relative flex items-center gap-2 p-1.5 rounded-[15px] bg-zinc-950/88">
+          <div class="serna-search-beam shadow-[0_16px_40px_-12px_rgba(0,0,0,0.55)]">
+            <div class="relative flex items-center gap-2 p-1.5 rounded-[15px] bg-zinc-950/70 backdrop-blur-md">
               <input
                 type="text"
                 bind:value={startQuery}
                 placeholder={t.addressBarPlaceholder}
                 aria-label={t.addressBarLabel}
-                class="flex-1 h-9 px-3.5 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+                class="flex-1 h-9 px-3.5 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-300/80 focus:outline-none"
               />
               <Button
                 type="submit"
                 disabled={!inTauri || !startQuery.trim()}
-                class="h-9 px-4 rounded-xl bg-sky-400 hover:bg-sky-300 text-sky-950 font-semibold transition-colors shrink-0"
+                class="h-9 px-4 rounded-xl bg-[#1da9f5] hover:bg-[#38bdf8] text-white font-semibold disabled:opacity-95 shadow-[0_4px_16px_-2px_rgba(29,169,245,0.45)] transition-colors shrink-0"
               >
                 {t.search}
               </Button>
@@ -1119,7 +1169,7 @@
                 type="button"
                 onclick={() => openStartUrl(bm.url)}
                 title={bm.url}
-                class="inline-flex items-center gap-1.5 px-3 h-8 rounded-xl bg-white/[0.05] hover:bg-white/[0.11] border border-white/[0.09] hover:border-white/20 text-xs text-zinc-200 hover:text-white max-w-[175px] truncate transition-all duration-150 hover:-translate-y-0.5 cursor-pointer"
+                class="inline-flex items-center gap-1.5 px-3 h-8 rounded-xl bg-zinc-950/45 hover:bg-zinc-950/65 backdrop-blur-md border border-white/15 hover:border-white/25 text-xs text-zinc-100 hover:text-white max-w-[175px] truncate transition-all duration-150 hover:-translate-y-0.5 cursor-pointer"
               >
                 <span class="text-amber-400 text-[11px] shrink-0" aria-hidden="true">★</span>
                 <span class="truncate">{bm.title}</span>
@@ -1128,26 +1178,37 @@
           </div>
         {/if}
 
-        <div class="flex flex-wrap items-center justify-center gap-2 pt-1 text-[11px] text-zinc-400">
-          <span class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full bg-white/[0.04] border border-white/[0.08] text-zinc-300">
-            <span
-              class="size-1.5 rounded-full {daemonConnected ? 'bg-emerald-400' : 'bg-rose-400'}"
-              aria-hidden="true"
-            ></span>
-            <span>{daemonConnected ? t.emptyShieldSummaryOn : t.emptyShieldSummaryOff}</span>
-          </span>
-          <span class="inline-flex items-center gap-1 px-2.5 h-7 rounded-full bg-white/[0.03] border border-white/[0.07]">
-            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+T</kbd>
-            <span class="text-zinc-500">·</span>
-            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+H</kbd>
-            <span class="text-zinc-500">·</span>
-            <kbd class="font-mono text-[10px] text-zinc-300">Ctrl+J</kbd>
-          </span>
-          {#if !inTauri}
-            <span class="text-xs text-zinc-400">{t.previewModeNotice}</span>
-          {/if}
-        </div>
+        {#if !inTauri}
+          <div class="flex items-center justify-center text-xs text-zinc-200">
+            <span>{t.previewModeNotice}</span>
+          </div>
+        {/if}
       </div>
+
+      {#if daemonConnected}
+        <span class="absolute bottom-4 left-4 inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full bg-zinc-950/35 backdrop-blur-md border border-white/10 text-[11px] text-zinc-200/90 select-none">
+          <span class="size-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>
+          <span>{t.emptyShieldSummaryOn}</span>
+        </span>
+      {:else}
+        <button
+          type="button"
+          onclick={() => void restartDaemon()}
+          disabled={daemonChecking}
+          class="absolute bottom-4 left-4 inline-flex items-center gap-2 px-3 h-8 rounded-full bg-rose-600/85 hover:bg-rose-500/95 backdrop-blur-md border border-rose-300/45 text-xs font-medium text-white shadow-[0_6px_20px_-4px_rgba(244,63,94,0.65)] transition-colors cursor-pointer disabled:opacity-75"
+        >
+          <span class="size-2 rounded-full bg-white animate-pulse" aria-hidden="true"></span>
+          <span>{daemonChecking ? t.stateUpdating : t.emptyShieldSummaryOff}</span>
+        </button>
+      {/if}
+
+      <span class="absolute bottom-4 right-4 inline-flex items-center gap-1 px-2.5 h-7 rounded-full bg-zinc-950/40 backdrop-blur-md border border-white/12 text-[11px] text-zinc-200/90 select-none">
+        <kbd class="font-mono text-[10px] text-zinc-100">Ctrl+T</kbd>
+        <span class="text-zinc-400">·</span>
+        <kbd class="font-mono text-[10px] text-zinc-100">Ctrl+H</kbd>
+        <span class="text-zinc-400">·</span>
+        <kbd class="font-mono text-[10px] text-zinc-100">Ctrl+J</kbd>
+      </span>
     </div>
 
     <!-- Collapsible 360px Right Sidebar -->
@@ -1155,7 +1216,7 @@
       <aside
         id="serna-sidebar"
         aria-label={sidebarPanel === 'history' ? t.historyPanelTitle : t.mediaPanelTitle}
-        class="fixed top-[80px] right-0 bottom-0 w-[360px] bg-zinc-950/55 border-l border-white/10 flex flex-col overflow-hidden"
+        class="fixed top-[76px] right-0 bottom-0 w-[360px] bg-zinc-950/65 backdrop-blur-xl border-l border-white/10 flex flex-col overflow-hidden"
       >
         <!-- Contextual Sidebar Header -->
         <div

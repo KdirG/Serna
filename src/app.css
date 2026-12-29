@@ -170,9 +170,13 @@ body {
 }
 
 .serna-start-glow {
-  background:
-    radial-gradient(640px 320px at 50% 34%, rgba(56, 189, 248, 0.09), transparent 72%),
-    radial-gradient(480px 260px at 58% 42%, rgba(16, 185, 129, 0.05), transparent 70%);
+  background-color: #09090b;
+  background-image:
+    linear-gradient(rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0.4)),
+    url('/start-bg.webp');
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
 }
 
 @media (prefers-reduced-motion: reduce) {
