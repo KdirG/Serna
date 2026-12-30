@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl,
 };
-use tauri::webview::NewWindowResponse;
+use tauri::webview::{DownloadEvent, NewWindowResponse};
 use url::Url;
 use uuid::Uuid;
 
@@ -21,6 +21,53 @@ pub const NEWTAB_URL: &str = "serna://newtab";
 pub fn is_newtab_url(raw: &str) -> bool {
     let t = raw.trim();
     t.is_empty() || t.eq_ignore_ascii_case("about:blank") || t.eq_ignore_ascii_case(NEWTAB_URL)
+}
+
+/// Strictly validates a local filesystem path or `file://` URI pointing to an existing `.pdf` file.
+/// Returns `(file_url, display_filename)` so WebView2's built-in Chromium PDF viewer can render it
+/// without ever permitting arbitrary local `.html`/`.js`/`.svg` execution.
+pub fn normalize_local_pdf_url(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path = if trimmed.to_ascii_lowercase().starts_with("file://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        parsed.to_file_path().ok()?
+    } else {
+        std::path::PathBuf::from(trimmed)
+    };
+
+    let is_pdf = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    if !is_pdf || !path.is_file() {
+        return None;
+    }
+
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    #[cfg(target_os = "windows")]
+    let clean_path = {
+        let s = canonical.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(stripped)
+        } else {
+            canonical
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let clean_path = canonical;
+
+    let file_name = clean_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Document.pdf")
+        .to_string();
+
+    let file_url = Url::from_file_path(&clean_path).ok()?.to_string();
+    Some((file_url, file_name))
 }
 
 const ALLOWED_EXTERNAL_SCHEMES: &[&str] = &["magnet", "mailto", "tel"];
@@ -207,8 +254,114 @@ struct TabManagerInner {
     sidebar_open: bool,
     fullscreen: bool,
     adblock_enabled: bool,
+    search_engine: String,
     streams: Vec<DetectedStream>,
     snapshots: HashMap<String, PageContentSnapshot>,
+}
+
+const VALID_SEARCH_ENGINES: &[&str] = &["duckduckgo", "google", "brave", "startpage", "bing"];
+const VALID_WALLPAPER_MODES: &[&str] = &["default", "none", "custom"];
+const MAX_CUSTOM_WALLPAPER_CHARS: usize = 5_500_000; // ~4 MB decoded WebP cap
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WallpaperConfig {
+    pub mode: String,
+    pub custom_data_url: Option<String>,
+}
+
+fn serna_config_dir() -> std::path::PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    home.join(".serna")
+}
+
+fn settings_file_path() -> std::path::PathBuf {
+    serna_config_dir().join("settings.json")
+}
+
+fn custom_wallpaper_path() -> std::path::PathBuf {
+    serna_config_dir().join("wallpaper.dataurl")
+}
+
+fn load_saved_setting_str(key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(settings_file_path()).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get(key)?.as_str().map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn persist_setting_str(key: &str, value: &str) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut obj = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    obj.insert(key.to_string(), serde_json::Value::String(value.to_string()));
+    if let Ok(json) = serde_json::to_string_pretty(&obj) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn load_saved_search_engine() -> String {
+    if let Some(eng) = load_saved_setting_str("search_engine") {
+        if VALID_SEARCH_ENGINES.contains(&eng.as_str()) {
+            return eng;
+        }
+    }
+    "duckduckgo".to_string()
+}
+
+fn persist_search_engine(engine: &str) {
+    persist_setting_str("search_engine", engine);
+}
+
+pub fn load_wallpaper_config() -> WallpaperConfig {
+    let custom_data_url = std::fs::read_to_string(custom_wallpaper_path())
+        .ok()
+        .filter(|s| s.starts_with("data:image/webp;base64,") && s.len() <= MAX_CUSTOM_WALLPAPER_CHARS);
+
+    let saved_mode = load_saved_setting_str("wallpaper_mode")
+        .filter(|m| VALID_WALLPAPER_MODES.contains(&m.as_str()))
+        .unwrap_or_else(|| "default".to_string());
+
+    let mode = if saved_mode == "custom" && custom_data_url.is_none() {
+        "default".to_string()
+    } else {
+        saved_mode
+    };
+
+    WallpaperConfig {
+        mode,
+        custom_data_url,
+    }
+}
+
+pub fn save_wallpaper_mode(mode: &str) -> Result<WallpaperConfig, String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    if !VALID_WALLPAPER_MODES.contains(&normalized.as_str()) {
+        return Err(format!("Unsupported wallpaper mode: {}", mode));
+    }
+    persist_setting_str("wallpaper_mode", &normalized);
+    Ok(load_wallpaper_config())
+}
+
+pub fn save_custom_wallpaper_data(data_url: &str) -> Result<WallpaperConfig, String> {
+    let trimmed = data_url.trim();
+    if !trimmed.starts_with("data:image/webp;base64,") {
+        return Err("Custom wallpaper must be an optimized WebP data URL".to_string());
+    }
+    if trimmed.len() > MAX_CUSTOM_WALLPAPER_CHARS {
+        return Err("Custom wallpaper exceeds 4 MB limit".to_string());
+    }
+    let dir = serna_config_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(custom_wallpaper_path(), trimmed).map_err(|e| e.to_string())?;
+    persist_setting_str("wallpaper_mode", "custom");
+    Ok(load_wallpaper_config())
 }
 
 #[derive(Clone)]
@@ -232,6 +385,7 @@ impl TabManager {
                 sidebar_open: false,
                 fullscreen: false,
                 adblock_enabled: true,
+                search_engine: load_saved_search_engine(),
                 streams: Vec::new(),
                 snapshots: HashMap::new(),
             })),
@@ -473,10 +627,35 @@ impl TabManager {
         }
     }
 
+    pub fn get_search_engine(&self) -> String {
+        self.inner.lock().unwrap().search_engine.clone()
+    }
+
+    pub fn set_search_engine(&self, engine: &str) -> Result<String, String> {
+        let normalized = engine.trim().to_ascii_lowercase();
+        if !VALID_SEARCH_ENGINES.contains(&normalized.as_str()) {
+            return Err(format!("Unsupported search engine: {}", engine));
+        }
+        self.inner.lock().unwrap().search_engine = normalized.clone();
+        persist_search_engine(&normalized);
+        Ok(normalized)
+    }
+
+    #[allow(dead_code)]
     pub fn normalize_url(raw: &str) -> String {
+        Self::normalize_url_with_engine(raw, "duckduckgo")
+    }
+
+    pub fn normalize_url_with_engine(raw: &str, engine: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
-            return "https://duckduckgo.com/?kak=-1&kax=-1&kaq=-1&kap=-1&kao=-1&kau=-1".to_string();
+            return match engine {
+                "google" => "https://www.google.com/".to_string(),
+                "brave" => "https://search.brave.com/".to_string(),
+                "startpage" => "https://www.startpage.com/".to_string(),
+                "bing" => "https://www.bing.com/".to_string(),
+                _ => "https://duckduckgo.com/?kak=-1&kax=-1&kaq=-1&kap=-1&kao=-1&kau=-1".to_string(),
+            };
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             return trimmed.to_string();
@@ -484,17 +663,41 @@ impl TabManager {
         if !trimmed.contains(' ') && trimmed.contains('.') {
             return format!("https://{}", trimmed);
         }
-        let mut search_url = Url::parse("https://duckduckgo.com/").expect("valid base url");
-        search_url
-            .query_pairs_mut()
-            .append_pair("q", trimmed)
-            .append_pair("kak", "-1")
-            .append_pair("kax", "-1")
-            .append_pair("kaq", "-1")
-            .append_pair("kap", "-1")
-            .append_pair("kao", "-1")
-            .append_pair("kau", "-1");
-        search_url.to_string()
+        match engine {
+            "google" => {
+                let mut u = Url::parse("https://www.google.com/search").expect("valid base url");
+                u.query_pairs_mut().append_pair("q", trimmed);
+                u.to_string()
+            }
+            "brave" => {
+                let mut u = Url::parse("https://search.brave.com/search").expect("valid base url");
+                u.query_pairs_mut().append_pair("q", trimmed);
+                u.to_string()
+            }
+            "startpage" => {
+                let mut u = Url::parse("https://www.startpage.com/do/search").expect("valid base url");
+                u.query_pairs_mut().append_pair("q", trimmed);
+                u.to_string()
+            }
+            "bing" => {
+                let mut u = Url::parse("https://www.bing.com/search").expect("valid base url");
+                u.query_pairs_mut().append_pair("q", trimmed);
+                u.to_string()
+            }
+            _ => {
+                let mut search_url = Url::parse("https://duckduckgo.com/").expect("valid base url");
+                search_url
+                    .query_pairs_mut()
+                    .append_pair("q", trimmed)
+                    .append_pair("kak", "-1")
+                    .append_pair("kax", "-1")
+                    .append_pair("kaq", "-1")
+                    .append_pair("kap", "-1")
+                    .append_pair("kao", "-1")
+                    .append_pair("kau", "-1");
+                search_url.to_string()
+            }
+        }
     }
 
     fn get_main_window(app: &AppHandle) -> Option<tauri::Window> {
@@ -545,6 +748,9 @@ impl TabManager {
         let app_title = app.clone();
         let tab_id_title = tab_label.clone();
 
+        // Clone for on_download (bridges native WebView2 file downloads into Serna's DownloadManager)
+        let app_dl = app.clone();
+
         let tabs_data_dir = app
             .path()
             .app_local_data_dir()
@@ -556,6 +762,22 @@ impl TabManager {
             .data_directory(tabs_data_dir)
             .additional_browser_args(PROXY_BROWSER_ARGS)
             .initialization_script(&init_js)
+            .on_download(move |_wv, event| {
+                if let Some(dm) = app_dl.try_state::<crate::downloader::DownloadManager>() {
+                    match event {
+                        DownloadEvent::Requested { url, destination } => {
+                            let dest = dm.unique_download_path(destination.as_path());
+                            *destination = dest.clone();
+                            dm.record_browser_download_started(&app_dl, url.to_string(), &dest);
+                        }
+                        DownloadEvent::Finished { url, path, success } => {
+                            dm.record_browser_download_finished(&app_dl, url.as_str(), path, success);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            })
             .on_new_window(move |new_url, features| {
                 let target = new_url.to_string();
                 let lower = target.trim().to_ascii_lowercase();
@@ -846,8 +1068,12 @@ impl TabManager {
         let (url_str, title, favicon) = if is_blank_newtab {
             // Do NOT spawn a WebView2 HWND so the Svelte start/new-tab screen is shown cleanly
             (NEWTAB_URL.to_string(), "New Tab".to_string(), None)
+        } else if let Some((pdf_url, pdf_name)) = normalize_local_pdf_url(&raw_str) {
+            self.spawn_child_webview(app, &tab_id, &pdf_url)?;
+            (pdf_url, pdf_name, None)
         } else {
-            let normalized = Self::normalize_url(&raw_str);
+            let engine = self.get_search_engine();
+            let normalized = Self::normalize_url_with_engine(&raw_str, &engine);
             let fav = Self::first_party_favicon(&normalized);
             self.spawn_child_webview(app, &tab_id, &normalized)?;
             (normalized.clone(), normalized, fav)
@@ -1044,7 +1270,12 @@ impl TabManager {
             return Ok(());
         }
 
-        let url_str = Self::normalize_url(raw_url);
+        let (url_str, local_title) = if let Some((pdf_url, pdf_name)) = normalize_local_pdf_url(raw_url) {
+            (pdf_url, Some(pdf_name))
+        } else {
+            let engine = self.get_search_engine();
+            (Self::normalize_url_with_engine(raw_url, &engine), None)
+        };
         let parsed = Url::parse(&url_str).map_err(|e| e.to_string())?;
 
         if let Some(wv) = app.get_webview(&target_id) {
@@ -1053,8 +1284,15 @@ impl TabManager {
             self.spawn_child_webview(app, &target_id, &url_str)?;
         }
 
-        let favicon = Self::first_party_favicon(&url_str);
+        let favicon = if local_title.is_some() {
+            None
+        } else {
+            Self::first_party_favicon(&url_str)
+        };
         self.update_tab_url(app, &target_id, url_str, favicon);
+        if let Some(title) = local_title {
+            self.update_tab_title(app, &target_id, title);
+        }
         Ok(())
     }
 
@@ -2078,5 +2316,43 @@ mod tests {
         );
         let search = TabManager::normalize_url("rust programming");
         assert!(search.starts_with("https://duckduckgo.com/?q=rust+programming"));
+
+        assert_eq!(
+            TabManager::normalize_url_with_engine("rust lang", "google"),
+            "https://www.google.com/search?q=rust+lang"
+        );
+        assert_eq!(
+            TabManager::normalize_url_with_engine("rust lang", "brave"),
+            "https://search.brave.com/search?q=rust+lang"
+        );
+        assert_eq!(
+            TabManager::normalize_url_with_engine("rust lang", "startpage"),
+            "https://www.startpage.com/do/search?q=rust+lang"
+        );
+        assert_eq!(
+            TabManager::normalize_url_with_engine("rust lang", "bing"),
+            "https://www.bing.com/search?q=rust+lang"
+        );
+    }
+
+    #[test]
+    fn test_local_pdf_validator_allows_only_existing_pdfs() {
+        let dir = std::env::temp_dir().join(format!("serna-pdf-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("sample.pdf");
+        let html_path = dir.join("evil.html");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&html_path, b"<script>alert(1)</script>").unwrap();
+
+        let ok = normalize_local_pdf_url(pdf_path.to_str().unwrap());
+        assert!(ok.is_some());
+        let (url, name) = ok.unwrap();
+        assert!(url.starts_with("file:///"));
+        assert_eq!(name, "sample.pdf");
+
+        assert!(normalize_local_pdf_url(html_path.to_str().unwrap()).is_none());
+        assert!(normalize_local_pdf_url("https://example.com/a.pdf").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

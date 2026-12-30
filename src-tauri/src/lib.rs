@@ -4,6 +4,7 @@ mod downloader;
 mod history;
 mod scripts;
 mod tabs;
+mod updater;
 mod userscripts;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,11 +18,94 @@ use tauri_plugin_shell::ShellExt;
 use crate::bookmarks::BookmarkStore;
 use crate::downloader::DownloadManager;
 use crate::history::{HistorySearchHit, HistoryStatus, HistoryVault};
-use crate::tabs::{DetectedStream, TabInfo, TabManager};
+use crate::tabs::{
+    load_wallpaper_config, save_custom_wallpaper_data, save_wallpaper_mode, DetectedStream,
+    TabInfo, TabManager, WallpaperConfig,
+};
 
 struct ManagedDaemon {
     child: Mutex<Option<CommandChild>>,
     exiting: AtomicBool,
+}
+
+#[tauri::command]
+fn get_search_engine(tabs: State<'_, TabManager>) -> String {
+    tabs.get_search_engine()
+}
+
+#[tauri::command]
+fn set_search_engine(tabs: State<'_, TabManager>, engine: String) -> Result<String, String> {
+    tabs.set_search_engine(&engine)
+}
+
+#[tauri::command]
+fn get_wallpaper_config() -> WallpaperConfig {
+    load_wallpaper_config()
+}
+
+#[tauri::command]
+fn set_wallpaper_mode(mode: String) -> Result<WallpaperConfig, String> {
+    save_wallpaper_mode(&mode)
+}
+
+#[tauri::command]
+fn save_custom_wallpaper(data_url: String) -> Result<WallpaperConfig, String> {
+    save_custom_wallpaper_data(&data_url)
+}
+
+#[tauri::command]
+async fn pick_local_pdf(app: AppHandle, tabs: State<'_, TabManager>) -> Result<Option<String>, String> {
+    let selected = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        #[cfg(target_os = "windows")]
+        use std::os::windows::process::CommandExt;
+
+        let ps_script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $f = New-Object System.Windows.Forms.OpenFileDialog; \
+            $f.Title = 'Open Local PDF in Serna Browser'; \
+            $f.Filter = 'PDF Files (*.pdf)|*.pdf'; \
+            if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }";
+
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-STA", "-Command", ps_script]);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to open PDF picker: {}", e))?;
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(chosen))
+        }
+    })
+    .await
+    .map_err(|e| format!("PDF picker task failed: {}", e))??;
+
+    if let Some(ref path) = selected {
+        tabs.create_tab(&app, Some(path.clone()))?;
+    }
+    Ok(selected)
+}
+
+#[tauri::command]
+fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
+    let mut cleared = false;
+    for (_, wv) in app.webviews() {
+        if wv.clear_all_browsing_data().is_ok() {
+            cleared = true;
+            break;
+        }
+    }
+    if !cleared {
+        if let Some(main_wv) = app.get_webview_window("main") {
+            main_wv
+                .clear_all_browsing_data()
+                .map_err(|e| format!("Failed to clear browsing data: {}", e))?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -366,7 +450,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_control_token,
             get_mcp_token,
+            get_search_engine,
+            set_search_engine,
+            get_wallpaper_config,
+            set_wallpaper_mode,
+            save_custom_wallpaper,
+            pick_local_pdf,
+            clear_browsing_data,
             restart_daemon,
+            updater::check_for_update,
+            updater::install_update,
             create_tab,
             switch_tab,
             close_tab,
@@ -441,11 +534,25 @@ pub fn run() {
             if let Some(main_win) = main_win {
                 let resize_handle = handle.clone();
                 let resize_tm = tab_manager.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::Resized(_) = event {
+                main_win.on_window_event(move |event| match event {
+                    WindowEvent::Resized(_) => {
                         let open = resize_tm.is_sidebar_open();
                         let _ = resize_tm.resize_active_webview(&resize_handle, open);
                     }
+                    WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        for path in paths {
+                            let is_pdf = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+                            if is_pdf {
+                                if let Some(p_str) = path.to_str() {
+                                    let _ = resize_tm.create_tab(&resize_handle, Some(p_str.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 });
             }
 

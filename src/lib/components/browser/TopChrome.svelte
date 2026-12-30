@@ -12,6 +12,7 @@
     History,
     Lock,
     Download,
+    Settings,
     Globe,
     Moon,
     Star
@@ -39,10 +40,12 @@
     togglingDpi: boolean;
     togglingAdblock: boolean;
     sidebarOpen: boolean;
-    sidebarPanel: 'media' | 'history';
+    sidebarPanel: 'media' | 'history' | 'settings';
     historyStatus: HistoryStatus;
     streamsCount: number;
     activeDownloadCount: number;
+    updateAvailable: boolean;
+    searchPlaceholder: string;
     isBookmarked: boolean;
     tabError: string;
     onClearTabError: () => void;
@@ -59,7 +62,7 @@
     onRetryDaemon: () => void;
     onDpiSwitchChange: (nextChecked: boolean) => void;
     onAdblockSwitchChange: (nextChecked: boolean) => void;
-    onToggleSidebar: (panel: 'media' | 'history') => void;
+    onToggleSidebar: (panel: 'media' | 'history' | 'settings') => void;
     onMinimize: () => void;
     onToggleMaximize: () => void;
     onCloseWindow: () => void;
@@ -86,6 +89,8 @@
     historyStatus,
     streamsCount,
     activeDownloadCount,
+    updateAvailable,
+    searchPlaceholder,
     isBookmarked,
     tabError,
     onClearTabError,
@@ -315,7 +320,7 @@
           onfocus={() => (urlFocused = true)}
           onblur={() => (urlFocused = false)}
           aria-label={t.addressBarLabel}
-          placeholder={t.addressBarPlaceholder}
+          placeholder={searchPlaceholder}
           class="h-8 rounded-lg pl-9 {!daemonConnected ? 'pr-32' : 'pr-16'} text-xs text-zinc-100 placeholder:text-zinc-300/70 transition-colors {isStartPage
             ? 'bg-zinc-950/50 border-white/[0.13] hover:bg-zinc-950/60 focus-visible:bg-zinc-950/75 focus-visible:border-sky-400/75 focus-visible:ring-sky-400/25'
             : 'bg-white/[0.06] border-white/[0.09] hover:bg-white/[0.09] focus-visible:bg-black/55 focus-visible:border-sky-400/75 focus-visible:ring-sky-400/25'}"
@@ -443,6 +448,27 @@
             >
               {mediaBadgeCount}
             </span>
+          {/if}
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={() => onToggleSidebar('settings')}
+          aria-expanded={sidebarOpen && sidebarPanel === 'settings'}
+          aria-controls="serna-sidebar"
+          title={t.settingsBtnTitle}
+          aria-label={t.settingsBtn}
+          class="relative size-6 rounded-md transition-colors {sidebarOpen && sidebarPanel === 'settings'
+            ? 'bg-sky-400/25 text-sky-100 hover:bg-sky-400/35'
+            : 'text-zinc-200 hover:bg-white/15 hover:text-white'}"
+        >
+          <Settings class="size-3.5" aria-hidden="true" />
+          {#if updateAvailable}
+            <span
+              class="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-sky-400 shadow-[0_0_6px_#38bdf8]"
+              aria-hidden="true"
+            ></span>
           {/if}
         </Button>
 

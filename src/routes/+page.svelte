@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { X, History, Download, CircleAlert } from '@lucide/svelte';
+  import { X, History, Download, Settings, CircleAlert } from '@lucide/svelte';
   import { Button } from '$lib/components/ui/button';
   import {
     dictionaries,
@@ -14,8 +14,14 @@
   import TopChrome from '$lib/components/browser/TopChrome.svelte';
   import HistoryPanel from '$lib/components/browser/HistoryPanel.svelte';
   import MediaPanel from '$lib/components/browser/MediaPanel.svelte';
+  import SettingsPanel from '$lib/components/browser/SettingsPanel.svelte';
   import SidebarFooter from '$lib/components/browser/SidebarFooter.svelte';
   import {
+    SEARCH_ENGINES,
+    type SearchEngineId,
+    type UpdateInfo,
+    type WallpaperConfig,
+    type WallpaperMode,
     type TabInfo,
     type DetectedStream,
     type DownloadProgress,
@@ -44,8 +50,20 @@
   let sidebarOpen = $state(false);
   let isFullscreen = $state(false);
   let isMaximized = $state(false);
-  let sidebarPanel = $state<'media' | 'history'>('media');
+  let sidebarPanel = $state<'media' | 'history' | 'settings'>('media');
   let mediaSubTab = $state<'streams' | 'downloads'>('streams');
+  let searchEngine = $state<SearchEngineId>('duckduckgo');
+  let updateInfo = $state<UpdateInfo | null>(null);
+  let updateChecking = $state(false);
+  let updateState = $state<'idle' | 'downloading' | 'launching'>('idle');
+  let updateError = $state('');
+  let wallpaper = $state<WallpaperConfig>({ mode: 'default', custom_data_url: null });
+  let wallpaperBusy = $state(false);
+  let wallpaperMessage = $state('');
+  let wallpaperError = $state('');
+  let clearingData = $state(false);
+  let clearDataMessage = $state('');
+  let clearDataError = $state('');
 
   let dpiEnabled = $state(false);
   let adblockEnabled = $state(true);
@@ -93,6 +111,19 @@
 
   let activeTab = $derived(tabs.find((tab) => tab.active) ?? null);
   let isStartPage = $derived(!activeTab || activeTab.url === 'serna://newtab');
+  let activeSearchEngineName = $derived(
+    SEARCH_ENGINES.find((e) => e.id === searchEngine)?.name ?? 'DuckDuckGo'
+  );
+  let searchPlaceholder = $derived(
+    locale === 'tr'
+      ? `${activeSearchEngineName} ile ara veya adres yaz...`
+      : `Search ${activeSearchEngineName} or enter URL...`
+  );
+  let customWallpaperStyle = $derived(
+    isStartPage && wallpaper.mode === 'custom' && wallpaper.custom_data_url
+      ? `background-color: #09090b; background-image: linear-gradient(rgba(0, 0, 0, 0.3), rgba(0, 0, 0, 0.4)), url("${wallpaper.custom_data_url}"); background-size: cover; background-position: center; background-repeat: no-repeat;`
+      : ''
+  );
   let isActiveTabBookmarked = $derived(
     !!activeTab?.url && bookmarks.some((b) => b.url === activeTab.url)
   );
@@ -457,7 +488,162 @@
     await safeInvoke('reload_tab').catch(() => {});
   }
 
-  async function toggleSidebar(targetPanel?: 'media' | 'history') {
+  async function selectSearchEngine(engine: SearchEngineId) {
+    searchEngine = engine;
+    if (!inTauri) return;
+    try {
+      const saved = await invoke<string>('set_search_engine', { engine });
+      if (SEARCH_ENGINES.some((e) => e.id === saved)) {
+        searchEngine = saved as SearchEngineId;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function checkForUpdate(silent = false) {
+    if (!inTauri || updateChecking) return;
+    updateChecking = true;
+    if (!silent) updateError = '';
+    try {
+      updateInfo = await invoke<UpdateInfo>('check_for_update');
+      updateError = '';
+    } catch (err) {
+      if (!silent) {
+        updateError = formatFriendlyError(err);
+      }
+    } finally {
+      updateChecking = false;
+    }
+  }
+
+  async function installUpdate() {
+    if (!inTauri || !updateInfo?.download_url || !updateInfo?.asset_name || updateState !== 'idle') {
+      return;
+    }
+    updateError = '';
+    updateState = 'downloading';
+    try {
+      await invoke('install_update', {
+        downloadUrl: updateInfo.download_url,
+        assetName: updateInfo.asset_name
+      });
+    } catch (err) {
+      updateError = formatFriendlyError(err);
+      updateState = 'idle';
+    }
+  }
+
+  async function selectWallpaperMode(mode: WallpaperMode) {
+    wallpaperError = '';
+    wallpaperMessage = '';
+    wallpaper = { ...wallpaper, mode };
+    if (!inTauri) return;
+    try {
+      wallpaper = await invoke<WallpaperConfig>('set_wallpaper_mode', { mode });
+    } catch (err) {
+      wallpaperError = formatFriendlyError(err);
+    }
+  }
+
+  function convertImageFileToWebp(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new window.Image();
+      img.onload = () => {
+        try {
+          const maxW = 2560;
+          const maxH = 1440;
+          let targetW = img.naturalWidth || img.width;
+          let targetH = img.naturalHeight || img.height;
+          if (targetW > maxW || targetH > maxH) {
+            const ratio = Math.min(maxW / targetW, maxH / targetH);
+            targetW = Math.max(1, Math.round(targetW * ratio));
+            targetH = Math.max(1, Math.round(targetH * ratio));
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          let dataUrl = canvas.toDataURL('image/webp', 0.82);
+          if (dataUrl.length > 4_500_000) {
+            dataUrl = canvas.toDataURL('image/webp', 0.68);
+          }
+          if (!dataUrl.startsWith('data:image/webp;base64,')) {
+            reject(new Error('WebP encoding is not supported in this environment'));
+            return;
+          }
+          resolve(dataUrl);
+        } catch (err) {
+          reject(err);
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Failed to decode selected image'));
+      };
+      img.src = objectUrl;
+    });
+  }
+
+  async function uploadWallpaperFile(file: File) {
+    if (wallpaperBusy) return;
+    wallpaperBusy = true;
+    wallpaperError = '';
+    wallpaperMessage = '';
+    try {
+      const dataUrl = await convertImageFileToWebp(file);
+      const approxKb = Math.round(((dataUrl.length - 'data:image/webp;base64,'.length) * 3) / 4 / 1024);
+      if (inTauri) {
+        wallpaper = await invoke<WallpaperConfig>('save_custom_wallpaper', { dataUrl });
+      } else {
+        wallpaper = { mode: 'custom', custom_data_url: dataUrl };
+      }
+      wallpaperMessage =
+        locale === 'tr' ? `WebP olarak kaydedildi (${approxKb} KB)` : `Saved as WebP (${approxKb} KB)`;
+    } catch (err) {
+      wallpaperError = formatFriendlyError(err);
+    } finally {
+      wallpaperBusy = false;
+    }
+  }
+
+  async function openLocalPdf() {
+    if (!inTauri) return;
+    try {
+      await invoke('pick_local_pdf');
+    } catch (err) {
+      tabError = formatFriendlyError(err);
+    }
+  }
+
+  async function clearBrowsingData() {
+    if (!inTauri || clearingData) return;
+    clearingData = true;
+    clearDataError = '';
+    clearDataMessage = '';
+    try {
+      await invoke('clear_browsing_data');
+      persistLocale(locale);
+      clearDataMessage = t.clearDataDone;
+      announce(t.clearDataDone);
+    } catch (err) {
+      clearDataError = formatFriendlyError(err);
+    } finally {
+      clearingData = false;
+    }
+  }
+
+  async function toggleSidebar(targetPanel?: 'media' | 'history' | 'settings') {
     if (targetPanel) {
       if (sidebarOpen && sidebarPanel === targetPanel) {
         sidebarOpen = false;
@@ -949,6 +1135,9 @@
     } else if (e.ctrlKey && !e.altKey && !e.shiftKey && key === 'j') {
       e.preventDefault();
       void toggleSidebar('media');
+    } else if (e.ctrlKey && !e.altKey && !e.shiftKey && key === 'o') {
+      e.preventDefault();
+      void openLocalPdf();
     }
   }
 
@@ -1005,6 +1194,15 @@
       );
 
       unlisteners.push(
+        await listen<string>('browser-download-started', () => {
+          mediaSubTab = 'downloads';
+          if (!sidebarOpen || sidebarPanel !== 'media') {
+            void toggleSidebar('media');
+          }
+        })
+      );
+
+      unlisteners.push(
         await listen('shortcut-toggle-history', () => {
           void toggleSidebar('history');
         })
@@ -1013,6 +1211,14 @@
       unlisteners.push(
         await listen<boolean>('fullscreen-changed', (event) => {
           isFullscreen = !!event.payload;
+        })
+      );
+
+      unlisteners.push(
+        await listen<string>('update-status', (event) => {
+          if (event.payload === 'downloading' || event.payload === 'launching') {
+            updateState = event.payload;
+          }
         })
       );
 
@@ -1025,9 +1231,17 @@
         downloadFolder = await invoke<string>('get_download_folder');
         historyStatus = await invoke<HistoryStatus>('history_status');
         bookmarks = await invoke<Bookmark[]>('list_bookmarks');
+        const savedEngine = await invoke<string>('get_search_engine');
+        if (SEARCH_ENGINES.some((e) => e.id === savedEngine)) {
+          searchEngine = savedEngine as SearchEngineId;
+        }
+        wallpaper = await invoke<WallpaperConfig>('get_wallpaper_config');
       } catch {
         // Initial sync failure handled gracefully on demand
       }
+
+      // Silent background update check on startup
+      void checkForUpdate(true);
     }
 
     await fetchDaemonStatus();
@@ -1054,7 +1268,16 @@
 <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
 
 <!-- Main Shell: Strict 76px Frameless Aura Top Chrome + Collapsible 360px Right Sidebar -->
-<div class="relative w-screen h-screen text-zinc-100 overflow-hidden {isStartPage ? 'serna-start-glow' : 'bg-[#0b0d12]'}">
+<div
+  class="relative w-screen h-screen text-zinc-100 overflow-hidden {isStartPage
+    ? wallpaper.mode === 'none'
+      ? 'serna-start-solid'
+      : wallpaper.mode === 'custom' && wallpaper.custom_data_url
+        ? ''
+        : 'serna-start-glow'
+    : 'bg-[#0b0d12]'}"
+  style={customWallpaperStyle}
+>
   {#if !isFullscreen}
     <TopChrome
       {t}
@@ -1077,6 +1300,8 @@
       {historyStatus}
       streamsCount={streams.length}
       {activeDownloadCount}
+      updateAvailable={!!updateInfo?.update_available}
+      {searchPlaceholder}
       isBookmarked={isActiveTabBookmarked}
       {tabError}
       onClearTabError={() => (tabError = '')}
@@ -1147,7 +1372,7 @@
               <input
                 type="text"
                 bind:value={startQuery}
-                placeholder={t.addressBarPlaceholder}
+                placeholder={searchPlaceholder}
                 aria-label={t.addressBarLabel}
                 class="flex-1 h-9 px-3.5 bg-transparent text-sm text-zinc-100 placeholder:text-zinc-300/80 focus:outline-none"
               />
@@ -1215,7 +1440,11 @@
     {#if sidebarOpen && !isFullscreen}
       <aside
         id="serna-sidebar"
-        aria-label={sidebarPanel === 'history' ? t.historyPanelTitle : t.mediaPanelTitle}
+        aria-label={sidebarPanel === 'history'
+          ? t.historyPanelTitle
+          : sidebarPanel === 'settings'
+            ? t.settingsPanelTitle
+            : t.mediaPanelTitle}
         class="fixed top-[76px] right-0 bottom-0 w-[360px] bg-zinc-950/65 backdrop-blur-xl border-l border-white/10 flex flex-col overflow-hidden"
       >
         <!-- Contextual Sidebar Header -->
@@ -1226,16 +1455,26 @@
             <div class="size-7 rounded-md bg-zinc-800 border border-zinc-700 text-sky-300 flex items-center justify-center shrink-0">
               {#if sidebarPanel === 'history'}
                 <History class="size-4" aria-hidden="true" />
+              {:else if sidebarPanel === 'settings'}
+                <Settings class="size-4" aria-hidden="true" />
               {:else}
                 <Download class="size-4" aria-hidden="true" />
               {/if}
             </div>
             <div class="min-w-0">
               <h2 class="text-xs font-semibold text-zinc-100 truncate">
-                {sidebarPanel === 'history' ? t.historyPanelTitle : t.mediaPanelTitle}
+                {sidebarPanel === 'history'
+                  ? t.historyPanelTitle
+                  : sidebarPanel === 'settings'
+                    ? t.settingsPanelTitle
+                    : t.mediaPanelTitle}
               </h2>
               <p class="text-[11px] text-zinc-400 truncate">
-                {sidebarPanel === 'history' ? t.historyPanelSubtitle : t.mediaPanelSubtitle}
+                {sidebarPanel === 'history'
+                  ? t.historyPanelSubtitle
+                  : sidebarPanel === 'settings'
+                    ? t.settingsPanelSubtitle
+                    : t.mediaPanelSubtitle}
               </p>
             </div>
           </div>
@@ -1302,6 +1541,32 @@
             onRemoveExcludedDomain={removeExcludedDomain}
             onOpenUrl={(url) => void createTab(url)}
             {formatVisitedAt}
+          />
+        {:else if sidebarPanel === 'settings'}
+          <SettingsPanel
+            {t}
+            {locale}
+            {inTauri}
+            {searchEngine}
+            {wallpaper}
+            {wallpaperBusy}
+            {wallpaperMessage}
+            {wallpaperError}
+            {updateInfo}
+            {updateChecking}
+            {updateState}
+            {updateError}
+            {clearingData}
+            {clearDataMessage}
+            {clearDataError}
+            onSelectSearchEngine={(eng) => void selectSearchEngine(eng)}
+            onSelectWallpaperMode={(mode) => void selectWallpaperMode(mode)}
+            onUploadWallpaperFile={(file) => void uploadWallpaperFile(file)}
+            onClearBrowsingData={() => void clearBrowsingData()}
+            onCheckUpdate={() => void checkForUpdate(false)}
+            onInstallUpdate={() => void installUpdate()}
+            onOpenUrl={(url) => void createTab(url)}
+            onToggleLocale={toggleLocale}
           />
         {:else}
           <MediaPanel

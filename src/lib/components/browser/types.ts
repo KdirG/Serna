@@ -71,3 +71,36 @@ export interface Bookmark {
 
 export const QUALITY_OPTIONS = ['best', '1080p', '720p', '480p', '360p'] as const;
 export type QualityOption = (typeof QUALITY_OPTIONS)[number];
+
+export type SearchEngineId = 'duckduckgo' | 'google' | 'brave' | 'startpage' | 'bing';
+
+export interface SearchEngineOption {
+  id: SearchEngineId;
+  name: string;
+  domain: string;
+}
+
+export const SEARCH_ENGINES: readonly SearchEngineOption[] = [
+  { id: 'duckduckgo', name: 'DuckDuckGo', domain: 'duckduckgo.com' },
+  { id: 'google', name: 'Google', domain: 'google.com' },
+  { id: 'brave', name: 'Brave', domain: 'search.brave.com' },
+  { id: 'startpage', name: 'Startpage', domain: 'startpage.com' },
+  { id: 'bing', name: 'Bing', domain: 'bing.com' }
+] as const;
+
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  download_url: string | null;
+  asset_name: string | null;
+  release_notes: string;
+}
+
+export type WallpaperMode = 'default' | 'none' | 'custom';
+
+export interface WallpaperConfig {
+  mode: WallpaperMode;
+  custom_data_url: string | null;
+}

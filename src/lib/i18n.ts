@@ -41,6 +41,36 @@ export interface Messages {
   historyPanelSubtitle: string;
   mediaPanelTitle: string;
   mediaPanelSubtitle: string;
+  settingsBtn: string;
+  settingsBtnTitle: string;
+  settingsPanelTitle: string;
+  settingsPanelSubtitle: string;
+  searchEngineTitle: string;
+  searchEngineHint: string;
+  updaterTitle: string;
+  updaterCurrentLabel: string;
+  updaterCheckBtn: string;
+  updaterChecking: string;
+  updaterUpToDate: string;
+  updaterAvailable: string;
+  updaterInstallBtn: string;
+  updaterDownloading: string;
+  updaterLaunching: string;
+  updaterOpenRelease: string;
+  languageTitle: string;
+  wallpaperTitle: string;
+  wallpaperHint: string;
+  wallpaperDefault: string;
+  wallpaperNone: string;
+  wallpaperCustom: string;
+  wallpaperUploadBtn: string;
+  wallpaperConverting: string;
+  privacyTitle: string;
+  privacyHint: string;
+  clearDataBtn: string;
+  clearDataConfirm: string;
+  clearDataDone: string;
+  clearingData: string;
 
   // Empty Canvas
   emptyHeadline: string;
@@ -168,6 +198,36 @@ const tr: Messages = {
   historyPanelSubtitle: 'Yerel tam metin arama kasası',
   mediaPanelTitle: 'Medya İndirici',
   mediaPanelSubtitle: 'Yakalanan akışlar ve indirme kuyruğu',
+  settingsBtn: 'Ayarlar',
+  settingsBtnTitle: 'Arama motoru ve otomatik güncelleme ayarları',
+  settingsPanelTitle: 'Ayarlar',
+  settingsPanelSubtitle: 'Arama motoru ve sürüm güncellemeleri',
+  searchEngineTitle: 'Varsayılan Arama Motoru',
+  searchEngineHint: 'Adres çubuğu ve giriş sekmesi aramalarında kullanılır.',
+  updaterTitle: 'Otomatik Güncelleme',
+  updaterCurrentLabel: 'Mevcut sürüm',
+  updaterCheckBtn: 'Güncellemeleri Denetle',
+  updaterChecking: 'Kontrol ediliyor...',
+  updaterUpToDate: 'Serna Browser güncel.',
+  updaterAvailable: 'Yeni sürüm mevcut',
+  updaterInstallBtn: 'İndir ve Güncelle',
+  updaterDownloading: 'Kurulum indiriliyor...',
+  updaterLaunching: 'Kurulum başlatılıyor...',
+  updaterOpenRelease: 'Sürüm Sayfasını Aç',
+  languageTitle: 'Arayüz Dili',
+  wallpaperTitle: 'Başlangıç Ekranı Duvar Kağıdı',
+  wallpaperHint: 'Seçilen özel görseller otomatik olarak 2K WebP formatına sıkıştırılır.',
+  wallpaperDefault: 'Doğa (Varsayılan)',
+  wallpaperNone: 'Sade Koyu',
+  wallpaperCustom: 'Özel Görsel',
+  wallpaperUploadBtn: 'Görsel Seç (Oto WebP)',
+  wallpaperConverting: 'WebP dönüştürülüyor...',
+  privacyTitle: 'Gizlilik ve Veriler',
+  privacyHint: 'Tüm sitelerin çerezlerini ve tarayıcı önbelleğini tek tıkla temizler.',
+  clearDataBtn: 'Çerez ve Önbelleği Temizle',
+  clearDataConfirm: 'Onayla ve Temizle',
+  clearDataDone: 'Çerezler ve önbellek temizlendi.',
+  clearingData: 'Temizleniyor...',
 
   emptyHeadline: 'Serna',
   emptySubline: 'Yeni bir sekme açarak başlayabilir veya yukarıdan DPI Kalkanı ve AdBlock durumunu yönetebilirsin.',
@@ -290,6 +350,36 @@ const en: Messages = {
   historyPanelSubtitle: 'Local encrypted full-text search',
   mediaPanelTitle: 'Media Downloader',
   mediaPanelSubtitle: 'Detected streams and download queue',
+  settingsBtn: 'Settings',
+  settingsBtnTitle: 'Search engine & automatic update settings',
+  settingsPanelTitle: 'Settings',
+  settingsPanelSubtitle: 'Search engine & app updates',
+  searchEngineTitle: 'Default Search Engine',
+  searchEngineHint: 'Used for address bar and start screen searches.',
+  updaterTitle: 'Automatic Updates',
+  updaterCurrentLabel: 'Current version',
+  updaterCheckBtn: 'Check for Updates',
+  updaterChecking: 'Checking...',
+  updaterUpToDate: 'Serna Browser is up to date.',
+  updaterAvailable: 'New version available',
+  updaterInstallBtn: 'Download & Update',
+  updaterDownloading: 'Downloading installer...',
+  updaterLaunching: 'Launching installer...',
+  updaterOpenRelease: 'Open Release Page',
+  languageTitle: 'Interface Language',
+  wallpaperTitle: 'Start Page Wallpaper',
+  wallpaperHint: 'Custom images are automatically resized and compressed to 2K WebP.',
+  wallpaperDefault: 'Nature (Default)',
+  wallpaperNone: 'Solid Dark',
+  wallpaperCustom: 'Custom Image',
+  wallpaperUploadBtn: 'Choose Image (Auto WebP)',
+  wallpaperConverting: 'Converting to WebP...',
+  privacyTitle: 'Privacy & Data',
+  privacyHint: 'Clears cookies and cached files across all websites in one click.',
+  clearDataBtn: 'Clear Cookies & Cache',
+  clearDataConfirm: 'Confirm & Clear',
+  clearDataDone: 'Cookies and cache cleared.',
+  clearingData: 'Clearing...',
 
   emptyHeadline: 'Serna',
   emptySubline: 'Open a new tab to start browsing, or toggle DPI Shield and AdBlock in the toolbar above.',

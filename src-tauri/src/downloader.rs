@@ -141,6 +141,153 @@ impl DownloadManager {
             .to_string()
     }
 
+    pub fn unique_download_path(&self, suggested: &std::path::Path) -> PathBuf {
+        let dir = self.inner.lock().unwrap().download_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_name = suggested
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.bin");
+        let safe_name: String = raw_name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                c if c.is_control() => '_',
+                other => other,
+            })
+            .collect();
+        let safe_name = if safe_name.trim().is_empty() {
+            "download.bin".to_string()
+        } else {
+            safe_name
+        };
+
+        let candidate = dir.join(&safe_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        let stem = PathBuf::from(&safe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download")
+            .to_string();
+        let ext = PathBuf::from(&safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e))
+            .unwrap_or_default();
+        for idx in 1..1000u32 {
+            let next = dir.join(format!("{} ({}){}", stem, idx, ext));
+            if !next.exists() {
+                return next;
+            }
+        }
+        dir.join(format!("{}-{}{}", stem, Uuid::new_v4().simple(), ext))
+    }
+
+    pub fn record_browser_download_started(
+        &self,
+        app: &AppHandle,
+        url: String,
+        dest_path: &std::path::Path,
+    ) -> String {
+        let id = format!("web-{}", Uuid::new_v4().simple());
+        let title = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("File")
+            .to_string();
+        let ext = dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("file")
+            .to_ascii_lowercase();
+        let output_dir = dest_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.get_download_dir());
+
+        let meta = DownloadProgressEvent {
+            id: id.clone(),
+            url,
+            title,
+            format: ext,
+            quality: "web".to_string(),
+            progress: 15.0,
+            status: "downloading".to_string(),
+            message: "Downloading via browser...".to_string(),
+            output_dir,
+            file_path: Some(dest_path.to_string_lossy().to_string()),
+        };
+
+        {
+            let mut guard = self.inner.lock().unwrap();
+            guard.order.insert(0, id.clone());
+            guard.entries.insert(
+                id.clone(),
+                DownloadEntry {
+                    meta: meta.clone(),
+                    referer: None,
+                    cookie: None,
+                    child: None,
+                    control_signal: None,
+                    started_at: SystemTime::now(),
+                    tried_stream_fallback: false,
+                },
+            );
+        }
+        self.persist();
+        let _ = app.emit("download-progress", &meta);
+        let _ = app.emit("downloads-updated", self.list_downloads());
+        let _ = app.emit("browser-download-started", &id);
+        id
+    }
+
+    pub fn record_browser_download_finished(
+        &self,
+        app: &AppHandle,
+        url: &str,
+        path: Option<PathBuf>,
+        success: bool,
+    ) {
+        let updated = {
+            let mut guard = self.inner.lock().unwrap();
+            let target_id = guard.order.iter().find(|id| {
+                guard.entries.get(*id).is_some_and(|e| {
+                    e.meta.id.starts_with("web-")
+                        && e.meta.status == "downloading"
+                        && (e.meta.url == url
+                            || path.as_ref().is_some_and(|p| {
+                                e.meta.file_path.as_deref() == Some(p.to_string_lossy().as_ref())
+                            }))
+                })
+            }).cloned();
+
+            let Some(id) = target_id else {
+                return;
+            };
+            let Some(entry) = guard.entries.get_mut(&id) else {
+                return;
+            };
+            if success {
+                entry.meta.status = "completed".to_string();
+                entry.meta.progress = 100.0;
+                entry.meta.message = "Download complete".to_string();
+                if let Some(p) = path {
+                    entry.meta.file_path = Some(p.to_string_lossy().to_string());
+                }
+            } else {
+                entry.meta.status = "error".to_string();
+                entry.meta.message = "Browser download failed or was cancelled".to_string();
+            }
+            entry.meta.clone()
+        };
+
+        self.persist();
+        let _ = app.emit("download-progress", &updated);
+        let _ = app.emit("downloads-updated", self.list_downloads());
+    }
+
     pub fn set_download_dir(&self, path: PathBuf) -> Result<String, String> {
         std::fs::create_dir_all(&path).map_err(|e| format!("Cannot create folder: {}", e))?;
         save_download_dir(&path);
