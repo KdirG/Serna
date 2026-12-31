@@ -28,6 +28,19 @@
 
 Uygulama paketine ayrı bir ~250 MB'lık Chromium motoru gömmek yerine Windows'un yerleşik **Edge WebView2 Runtime** altyapısını kullandığı için çok hafif kalır, hızlı açılır ve düşük RAM tüketir. Bu nedenle kendini  **hafiflik, hız ve pratik güç kullanıcısı araçları** üzerine kurulu günlük bir yardımcı tarayıcı olarak konumlandırır: yeniden başlatmasız DPI aşma, anlık açılıp kapanabilen ağ seviyesi reklam engelleyici, çapraz kaynak (cross-origin) akış yakalayıcı & medya indirici, şifreli yerel tam metin geçmiş arama, kullanıcı betikleri, Windows 11 Mica/Acrylic yerel pencere dokusu ve gömülü MCP sunucusunu tek kabukta toplar.
 
+## Canlı Önizlemeler
+
+### Çerçevesiz Aura Üst Çubuk, DPI Kalkanı ve AdBlock
+![Serna Browser Aura Üst Çubuk ve Kalkanlar](docs/demos/demo-aura-shields-tr.gif)
+
+### Ayarlar ve Gizlilik Merkezi (Arama Motorları, Oto-2K WebP Duvar Kağıdı ve Güncelleyici)
+![Serna Browser Ayarlar ve Gizlilik Merkezi](docs/demos/demo-settings-tr.gif)
+
+### Medya İndirici ve Şifreli Geçmiş Kasası
+![Serna Browser Medya İndirici ve Şifreli Geçmiş Kasası](docs/demos/demo-media-history-tr.gif)
+
+---
+
 ## Temel Özellikler
 
 ### 1. Ultra Hafif Mimari ve Yerel Windows 11 Deneyimi

@@ -28,6 +28,19 @@
 
 Because it uses Windows' built-in **Edge WebView2 Runtime** instead of bundling a separate ~250 MB Chromium engine, Serna stays small, fast to launch, and easy on RAM — making it a practical daily **power-user & utility browser** . It brings together zero-restart DPI circumvention, toggleable network-level adblocking, native cross-origin stream sniffing & downloading, encrypted local full-text history search, userscripts, Windows 11 Mica/Acrylic native visuals, and an embedded Model Context Protocol (MCP) server in one cohesive shell.
 
+## Live Previews
+
+### Frameless Aura Top Bar, DPI Shield & AdBlock
+![Serna Browser Aura Top Bar and Shields](docs/demos/demo-aura-shields-en.gif)
+
+### Settings & Privacy Center (Search Engines, Auto-2K WebP Wallpapers & Auto-Updater)
+![Serna Browser Settings and Privacy Center](docs/demos/demo-settings-en.gif)
+
+### Media Downloader & Encrypted History Vault
+![Serna Browser Media Downloader and History Vault](docs/demos/demo-media-history-en.gif)
+
+---
+
 ## Key Features
 
 ### 1. Ultra-Lightweight Footprint & Native Windows 11 Feel
